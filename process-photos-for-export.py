@@ -63,9 +63,9 @@ THE SOFTWARE.
 import argparse
 import copy
 import json
-import os
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -73,6 +73,10 @@ OOC_FORMAT = "jpg"
 EDIT_FORMATS = ["tif", "tiff"]
 EDIT_SUFFIX = "_edited"
 EXPORT_FORMAT = "jpg"
+
+INDENT = "  "
+
+EXIT_CODE_WARNINGS = 2
 
 BORDER_SEPARATOR_DARK_COLOR = "icc-color(gray, 0.6)"
 BORDER_SEPARATOR_LIGHT_COLOR = "icc-color(gray, 0.8)"
@@ -357,7 +361,7 @@ def convert_tiff_to_jpeg(
     locations: ProjectLocations,
     resize_options: ResizeOptions,
     verbose: bool,
-):
+) -> list[str]:
     target_normalized_name = file.name.removesuffix("-Enhanced-NR")
 
     source_file = file.source_file
@@ -395,7 +399,39 @@ def convert_tiff_to_jpeg(
     if verbose:
         print()
         print(" ".join(magick))
-    subprocess.run(magick, check=False)
+    magick_process = subprocess.run(magick, check=False)
+    if magick_process.returncode != 0 or not target_file.is_file():
+        return [f"Could not convert {source_file.name} to {target_file.name}"]
+    return []
+
+
+def join_exiv2_print_lines(lines: list[str]) -> list[str]:
+    """
+    'exiv2 -PVk' prints multi-line values as-is, so a value containing a
+    newline spills onto following lines that are not valid 'exiv2 -m'
+    commands. Join such continuation lines to the preceding 'set' command.
+    """
+    commands = []
+    for line in lines:
+        # '.strip()' is a workaround for https://github.com/Exiv2/exiv2/issues/2836
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("set ") or not commands:
+            commands.append(line)
+        else:
+            commands[-1] = f"{commands[-1]} {line}"
+    return commands
+
+
+def exiv2_command_key(command: str) -> str:
+    parts = command.split()
+    return parts[1] if len(parts) > 1 else command
+
+
+def print_exiv2_error(process: subprocess.CompletedProcess, verbose: bool):
+    if verbose and process.stderr:
+        print(process.stderr.rstrip(), file=sys.stderr)
 
 
 def copy_metadata(
@@ -403,7 +439,7 @@ def copy_metadata(
     locations: ProjectLocations,
     metadata_options: MetadataOptions,
     verbose: bool,
-):
+) -> list[str]:
     source_normalized_name = file.name.removesuffix("-BW").removesuffix(
         "-Enhanced-NR"
     )
@@ -419,9 +455,7 @@ def copy_metadata(
         if not any(matching_raw_files):
             matching_raw_files = sorted(locations.project_dir.glob(pattern))
             if not any(matching_raw_files):
-                raise ApplicationError(
-                    f'No "{pattern}" files found to copy metadata from'
-                )
+                return [f'No "{pattern}" files found to copy metadata from']
         source_file = matching_raw_files[0]
 
     exiv2_cleanup = ["exiv2", "rm", str(target_file)]
@@ -429,9 +463,12 @@ def copy_metadata(
     if verbose:
         print()
         print(" ".join(exiv2_cleanup))
-    exiv2_cleanup_process = subprocess.run(exiv2_cleanup, check=False)
+    exiv2_cleanup_process = subprocess.run(
+        exiv2_cleanup, capture_output=True, text=True, check=False
+    )
     if exiv2_cleanup_process.returncode != 0:
-        raise ApplicationError(f"Could not clean metadata for {target_file}")
+        print_exiv2_error(exiv2_cleanup_process, verbose)
+        return [f"Could not clean metadata for {target_file.name}"]
 
     exiv2_tags_options = []
     for x in EXIF_TAGS:
@@ -445,14 +482,17 @@ def copy_metadata(
         exiv2_export, capture_output=True, encoding="utf-8", check=False
     )
     if exiv2_export_process.returncode != 0:
-        raise ApplicationError(f"Could not get metadata from {source_file}")
+        print_exiv2_error(exiv2_export_process, verbose)
+        return [f"Could not get metadata from {source_file.name}"]
 
-    # '.strip()' is a workaround for https://github.com/Exiv2/exiv2/issues/2836
     exif_tags = append_metadata_overrides(
-        [x.strip() for x in exiv2_export_process.stdout.splitlines()], metadata_options
+        join_exiv2_print_lines(exiv2_export_process.stdout.splitlines()),
+        metadata_options,
     )
+    if not exif_tags:
+        return []
 
-    exiv2_import_input = os.linesep.join(exif_tags)
+    exiv2_import_input = "\n".join(exif_tags)
 
     if verbose:
         print()
@@ -461,10 +501,35 @@ def copy_metadata(
         print("EOF")
     exiv2_import = ["exiv2", "-m-", str(target_file)]
     exiv2_import_process = subprocess.run(
-        exiv2_import, input=exiv2_import_input, text=True, check=False
+        exiv2_import,
+        input=exiv2_import_input,
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    if exiv2_import_process.returncode != 0:
-        raise ApplicationError(f"Could not set metadata for {target_file}")
+    if exiv2_import_process.returncode == 0:
+        return []
+
+    # exiv2 rejects the whole command file if any command is invalid,
+    # so retry tag by tag to set as much metadata as possible
+    print_exiv2_error(exiv2_import_process, verbose)
+    if verbose:
+        print()
+        print("Bulk metadata import failed, retrying tag by tag")
+
+    failed_keys = []
+    for command in exif_tags:
+        exiv2_set = ["exiv2", "-M", command, str(target_file)]
+        if verbose:
+            print(f"exiv2 -M '{command}' {target_file}")
+        exiv2_set_process = subprocess.run(
+            exiv2_set, capture_output=True, text=True, check=False
+        )
+        if exiv2_set_process.returncode != 0:
+            print_exiv2_error(exiv2_set_process, verbose)
+            failed_keys.append(exiv2_command_key(command))
+
+    return [f"Could not set {key}" for key in failed_keys]
 
 
 def process_for_sharing(
@@ -472,7 +537,7 @@ def process_for_sharing(
     resize_options: ResizeOptions,
     metadata_options: MetadataOptions,
     verbose: bool,
-):
+) -> int:
     if not metadata_options.overrides_file:
         default_exif_json = Path.home() / "Pictures" / "Library" / "exif.json"
         if default_exif_json.is_file():
@@ -493,18 +558,33 @@ def process_for_sharing(
 
     tiff_files = get_edited_files(locations.edit_dir)
 
+    warnings: list[tuple[str, str]] = []
+
     for f in tiff_files:
         if verbose:
             print("---")
-        print(f.source_file.name)
-        convert_tiff_to_jpeg(f, locations, resize_options, verbose)
-        copy_metadata(f, locations, metadata_options, verbose)
+        print(f.source_file.name, flush=True)
+        file_warnings = convert_tiff_to_jpeg(f, locations, resize_options, verbose)
+        if not file_warnings:
+            file_warnings = copy_metadata(f, locations, metadata_options, verbose)
+        sys.stdout.flush()
+        for w in file_warnings:
+            print(f"{INDENT}⚠️ {w}", file=sys.stderr)
+            warnings.append((f.source_file.name, w))
         if verbose:
             print()
     count = len(tiff_files)
     if verbose and count > 0:
         print("---")
-    print(f"Done ({count} {pluralize('file', count)})")
+
+    summary = f"{count} {pluralize('file', count)}"
+    if warnings:
+        summary += f", {len(warnings)} {pluralize('warning', len(warnings))}"
+    print(f"Done ({summary})", flush=True)
+    for name, w in warnings:
+        print(f"⚠️ {name}: {w}", file=sys.stderr)
+
+    return len(warnings)
 
 
 if __name__ == "__main__":
@@ -537,4 +617,8 @@ if __name__ == "__main__":
     resize_options = get_resize_options(args.size, border_options)
     metadata_options = get_metadata_options(args.exif)
 
-    process_for_sharing(locations, resize_options, metadata_options, args.verbose)
+    warnings_count = process_for_sharing(
+        locations, resize_options, metadata_options, args.verbose
+    )
+    if warnings_count:
+        sys.exit(EXIT_CODE_WARNINGS)
