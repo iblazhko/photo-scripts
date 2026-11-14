@@ -25,8 +25,8 @@ into 2_EXPORT (".tif" and ".tiff" extensions are treated the same,
 
 * Exported files are rescaled to fit small/medium/large export size,
     converted to JPEG [--size large|medium|small] (default=large)
-* White border is added (around 5%, optional)
-    [--border | --no-border] (default=True)
+* White border is added, sized as a percentage of the resized image's
+    long edge [--border large|medium|small|none] (default=medium)
 * Basic EXIF metadata is copied from raw / OOC JPEG files to resulting JPEGs
 * EXIF data can be modified using
     [--exif <overrides rules file>] (default=None)
@@ -137,15 +137,19 @@ class EditedFile:
 
 @dataclass
 class BorderSeparatorOptions:
+    """Sizes are percentages of the resized image's long edge"""
+
     color: str
-    size: int
+    size_percent: float
 
 
 @dataclass
 class BorderOptions:
+    """Sizes are percentages of the resized image's long edge"""
+
     color: str
-    size: int
-    bottom_padding: int
+    size_percent: float
+    bottom_padding_percent: float
     separators: list[BorderSeparatorOptions]
 
 
@@ -190,31 +194,31 @@ def get_border_options(size: str) -> BorderOptions:
         case "large":
             return BorderOptions(
                 BORDER_COLOR,
-                200,
-                40,
+                5.0,
+                1.0,
                 [
-                    BorderSeparatorOptions(BORDER_SEPARATOR_LIGHT_COLOR, 2),
-                    BorderSeparatorOptions(BORDER_SEPARATOR_DARK_COLOR, 2),
+                    BorderSeparatorOptions(BORDER_SEPARATOR_LIGHT_COLOR, 0.1),
+                    BorderSeparatorOptions(BORDER_SEPARATOR_DARK_COLOR, 0.1),
                 ],
             )
         case "medium":
             return BorderOptions(
                 BORDER_COLOR,
-                46,
+                1.5,
                 0,
                 [
-                    BorderSeparatorOptions(BORDER_SEPARATOR_LIGHT_COLOR, 2),
-                    BorderSeparatorOptions(BORDER_SEPARATOR_DARK_COLOR, 2),
+                    BorderSeparatorOptions(BORDER_SEPARATOR_LIGHT_COLOR, 0.075),
+                    BorderSeparatorOptions(BORDER_SEPARATOR_DARK_COLOR, 0.075),
                 ],
             )
         case "small":
             return BorderOptions(
                 BORDER_COLOR,
-                2,
+                0.05,
                 0,
                 [
-                    BorderSeparatorOptions(BORDER_SEPARATOR_LIGHT_COLOR, 1),
-                    BorderSeparatorOptions(BORDER_SEPARATOR_DARK_COLOR, 1),
+                    BorderSeparatorOptions(BORDER_SEPARATOR_LIGHT_COLOR, 0.025),
+                    BorderSeparatorOptions(BORDER_SEPARATOR_DARK_COLOR, 0.025),
                 ],
             )
         case "none":
@@ -356,6 +360,11 @@ def get_edited_files(edit_dir: Path) -> list[EditedFile]:
     return [EditedFile(fs[0], n) for n, fs in sorted(files_by_name.items())]
 
 
+def border_size_fx(percent: float, min_size: int) -> str:
+    """ImageMagick expression for a size as a percentage of the long edge"""
+    return f"%[fx:max({min_size},round(max(w,h)*{percent:g}/100))]"
+
+
 def convert_tiff_to_jpeg(
     file: EditedFile,
     locations: ProjectLocations,
@@ -370,18 +379,33 @@ def convert_tiff_to_jpeg(
     # fmt: off
     border_options = []
     if resize_options.border:
+        # All sizes are computed from the resized image, before any border
+        # is added, and stored as ImageMagick options for later reference
         b = resize_options.border
-        for s in b.separators:
+        separator_sizes = [
+            (f"separator_size_{i}", s) for i, s in enumerate(b.separators)
+        ]
+        for name, s in separator_sizes:
+            border_options.extend([
+                "-set", f"option:{name}", border_size_fx(s.size_percent, 1),
+            ])
+        border_options.extend([
+            "-set", "option:border_size", border_size_fx(b.size_percent, 1),
+            "-set", "option:bottom_padding",
+                border_size_fx(b.bottom_padding_percent, 0),
+        ])
+
+        for name, s in separator_sizes:
             border_options.extend([
                 "-bordercolor", f"{s.color}",
-                "-border",      f"{s.size}",
+                "-border",      f"%[{name}]",
             ])
 
         border_options.extend([
             "-bordercolor", f"{b.color}",
-            "-border",      f"{b.size}",
+            "-border",      "%[border_size]",
             "-background",  f"{b.color}",
-            "-extent",      f"0x%[fx:h+{b.bottom_padding}]",
+            "-extent",      "0x%[fx:h+%[bottom_padding]]",
         ])
 
     magick = [
@@ -551,7 +575,11 @@ def process_for_sharing(
     print(
         f"Size           : {resize_options.image_width}x{resize_options.image_height}"
     )
-    border_size = resize_options.border.size if resize_options.border else "None"
+    border_size = (
+        f"{resize_options.border.size_percent:g}% of long edge"
+        if resize_options.border
+        else "None"
+    )
     print(f"Border         : {border_size}")
     print(f"EXIF overrides : {metadata_options.overrides_file or 'None'}")
     print("=" * 80)

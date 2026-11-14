@@ -42,7 +42,7 @@ LIBRARY/
 
 **`rename-raw-photos.py`** — renames files in `0_RAW/` in-place. Extracts `DateTimeOriginal` from EXIF via `exiv2`, takes the last 4 digits of the original filename as the camera-assigned image number, produces `YYYYMMDD_hhmm_NNNN.ext` (extension lowercased). Must be run from the project directory.
 
-**`process-photos-for-export.py`** — converts TIFFs from `1_EDIT/` to JPEGs in `2_EXPORT/`. Pipeline: resize with ImageMagick → strip EXIF → copy a curated subset of EXIF tags from the matching OOC JPEG or RAW → apply override rules. Must be run from the project directory. Falls back to `~/Pictures/Library/exif.json` if `--exif` is not specified.
+**`process-photos-for-export.py`** — converts TIFFs from `1_EDIT/` to JPEGs in `2_EXPORT/`. Pipeline: resize with ImageMagick → add border (sizes are percentages of the resized image's long edge, computed inside the `magick` call via `-set option:…` + `%[fx:…]`) → strip EXIF → copy a curated subset of EXIF tags from the matching OOC JPEG or RAW → apply override rules. Must be run from the project directory. Falls back to `~/Pictures/Library/exif.json` if `--exif` is not specified.
 
 **`cleanup-photo-library.py`** — walks the library tree (detecting project dirs by presence of `0_RAW`/`1_EDIT`/`2_EXPORT` subdirs), then optionally: removes `._*` dot files, removes `1_EDIT` contents, removes `2_EXPORT` contents, replaces select files in the project root with hard links to matching files in `0_RAW` (verified by MD5), and fixes file permissions (raw files read-only, XMP files read-write, executable bit stripped). Has `--dry_run` mode.
 
