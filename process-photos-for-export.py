@@ -12,11 +12,12 @@ Assuming following project structure:
     1_EDIT/ -- assuming files here are full-size TIFFs
         file1.tif
         file1-BW.tif
-        file2.tif
+        file2_edited.tiff
     2_EXPORT/
 
 This script will convert TIFFs from 1_EDIT to JPEGs and put them
-into 2_EXPORT:
+into 2_EXPORT (".tif" and ".tiff" extensions are treated the same,
+"_edited" filename suffix is ignored):
     2_EXPORT/
         file1.jpg
         file1-BW.jpg
@@ -69,7 +70,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 OOC_FORMAT = "jpg"
-EDIT_FORMAT = "tif"
+EDIT_FORMATS = ["tif", "tiff"]
+EDIT_SUFFIX = "_edited"
 EXPORT_FORMAT = "jpg"
 
 BORDER_SEPARATOR_DARK_COLOR = "icc-color(gray, 0.6)"
@@ -121,6 +123,12 @@ class ProjectLocations:
     raw_dir: Path
     edit_dir: Path
     export_dir: Path
+
+
+@dataclass
+class EditedFile:
+    source_file: Path
+    name: str
 
 
 @dataclass
@@ -322,21 +330,37 @@ def get_project_locations() -> ProjectLocations:
     return ProjectLocations(project_dir, raw_dir, edit_dir, export_dir)
 
 
-def get_edited_files(edit_dir: Path) -> list[str]:
-    files = [f.stem for f in edit_dir.glob(f"*.{EDIT_FORMAT}")]
+def get_edited_files(edit_dir: Path) -> list[EditedFile]:
+    files_by_name: dict[str, list[Path]] = {}
+    for ext in EDIT_FORMATS:
+        for f in edit_dir.glob(f"*.{ext}"):
+            name = f.stem.removesuffix(EDIT_SUFFIX)
+            files_by_name.setdefault(name, []).append(f)
 
-    if not any(files):
-        raise ApplicationError(f'No "*.{EDIT_FORMAT}" files found in "{edit_dir}"')
+    if not files_by_name:
+        patterns = ", ".join(f'"*.{ext}"' for ext in EDIT_FORMATS)
+        raise ApplicationError(f'No {patterns} files found in "{edit_dir}"')
 
-    return files
+    conflicts = {n: fs for n, fs in files_by_name.items() if len(fs) > 1}
+    if conflicts:
+        details = "; ".join(
+            ", ".join(f'"{f.name}"' for f in sorted(fs))
+            for _, fs in sorted(conflicts.items())
+        )
+        raise ApplicationError(f"Ambiguous edited files: {details}")
+
+    return [EditedFile(fs[0], n) for n, fs in sorted(files_by_name.items())]
 
 
 def convert_tiff_to_jpeg(
-    file: str, locations: ProjectLocations, resize_options: ResizeOptions, verbose: bool
+    file: EditedFile,
+    locations: ProjectLocations,
+    resize_options: ResizeOptions,
+    verbose: bool,
 ):
-    target_normalized_name = file.removesuffix("-Enhanced-NR")
+    target_normalized_name = file.name.removesuffix("-Enhanced-NR")
 
-    source_file = locations.edit_dir / f"{file}.{EDIT_FORMAT}"
+    source_file = file.source_file
     target_file = locations.export_dir / f"{target_normalized_name}.{EXPORT_FORMAT}"
 
     # fmt: off
@@ -375,13 +399,15 @@ def convert_tiff_to_jpeg(
 
 
 def copy_metadata(
-    file: str,
+    file: EditedFile,
     locations: ProjectLocations,
     metadata_options: MetadataOptions,
     verbose: bool,
 ):
-    source_normalized_name = file.removesuffix("-BW").removesuffix("-Enhanced-NR")
-    target_normalized_name = file.removesuffix("-Enhanced-NR")
+    source_normalized_name = file.name.removesuffix("-BW").removesuffix(
+        "-Enhanced-NR"
+    )
+    target_normalized_name = file.name.removesuffix("-Enhanced-NR")
 
     source_file = locations.raw_dir / f"{source_normalized_name}.{OOC_FORMAT}"
     target_file = locations.export_dir / f"{target_normalized_name}.{EXPORT_FORMAT}"
@@ -465,12 +491,12 @@ def process_for_sharing(
     print(f"EXIF overrides : {metadata_options.overrides_file or 'None'}")
     print("=" * 80)
 
-    tiff_files = sorted(get_edited_files(locations.edit_dir))
+    tiff_files = get_edited_files(locations.edit_dir)
 
     for f in tiff_files:
         if verbose:
             print("---")
-        print(f)
+        print(f.source_file.name)
         convert_tiff_to_jpeg(f, locations, resize_options, verbose)
         copy_metadata(f, locations, metadata_options, verbose)
         if verbose:

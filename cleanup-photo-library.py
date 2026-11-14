@@ -201,7 +201,7 @@ def set_files_permissions(project_path: Path, hardlink_selects: bool, dry_run: b
         if x.is_file():
             if hardlink_selects and (x in raw_path_set):
                 continue
-            if x.suffix.lower() == ".xmp":
+            if x.suffix.lower() in (".xmp", ".fpxmp", ".rrdata"):
                 set_file_readwrite(x, x.name, dry_run)
             else:
                 set_file_readonly(x, x.name, dry_run)
