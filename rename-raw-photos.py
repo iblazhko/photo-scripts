@@ -15,11 +15,14 @@ Assuming following project structure:
 This script will:
 * convert extensions to lowercase
 * take last 4 digits of the raw file name, assuming this is a
-  picture number assigned by a camera
+  picture number assigned by a camera; if the name does not end with
+  4 digits, use 0000 instead and show a warning
 * append datetime prefix
 * rename raw files in 0_RAW in-place
-* rename nothing if any file cannot be renamed (no EXIF timestamp,
-  no camera number, or the new name would clash with another file)
+* skip a file, with a warning, if its new name clashes with an existing
+  file or with the new name of another file (files are handled in sorted
+  order, so the first of several files with the same new name is renamed)
+* skip a file, with a warning, if it has no EXIF timestamp
 
 Resulting file names will look like this:
 
@@ -59,6 +62,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 REQUIRED_TOOLS = ["exiv2"]
@@ -66,6 +70,13 @@ REQUIRED_TOOLS = ["exiv2"]
 EXIV2_DATETIME_ORIGINAL = "Exif.Photo.DateTimeOriginal"
 
 camera_number_re = re.compile(r"\d{4}")
+# used in new names when a file name does not end with a camera number
+CAMERA_NUMBER_PLACEHOLDER = "0000"
+
+EXIT_CODE_ERROR = 1
+# files were renamed, but some with a placeholder or not at all;
+# not 2, which is what argparse uses for invalid command line arguments
+EXIT_CODE_WARNINGS = 3
 
 # matches 'exiv2 -PVk' output, which pads the key and type columns, e.g.
 # "set Exif.Photo.DateTimeOriginal                  Ascii      2024:05:01 10:20:30"
@@ -128,7 +139,10 @@ def get_timestamp_prefix(exiv2_output: str) -> str | None:
 
 
 def read_exif_datetime(raw_file_path: Path) -> str:
-    """'exiv2 -PVk' output for the file's DateTimeOriginal tag"""
+    """
+    'exiv2 -PVk' output for the file's DateTimeOriginal tag; empty if the file
+    has no such tag. Raises ApplicationError if exiv2 cannot read the file.
+    """
     # fmt: off
     exiv2_timestamp = [
         "exiv2",
@@ -145,27 +159,30 @@ def read_exif_datetime(raw_file_path: Path) -> str:
         errors="replace",
         check=False,
     )
-    if exiv2_process.returncode != 0:
-        exiv2_error = exiv2_process.stderr.strip()
-        details = f" ({exiv2_error.splitlines()[-1]})" if exiv2_error else ""
+    return interpret_exiv2_print_result(exiv2_process)
+
+
+def interpret_exiv2_print_result(process: subprocess.CompletedProcess[str]) -> str:
+    # exiv2 exits with 1 and prints nothing when the file has no matching tag,
+    # and prints an error message when it cannot read the file
+    exiv2_error = process.stderr.strip()
+    if process.returncode != 0 and exiv2_error:
         raise ApplicationError(
-            f'Could not extract EXIF timestamp: "{raw_file_path}"{details}'
+            f"could not read EXIF timestamp ({exiv2_error.splitlines()[-1]})"
         )
-    return exiv2_process.stdout
+    return process.stdout
 
 
 def get_new_raw_file_path(
     raw_file_path: Path,
     read_datetime: Callable[[Path], str] = read_exif_datetime,
 ) -> Path:
-    camera_number = get_camera_number(raw_file_path.stem)
-    if camera_number is None:
-        raise ApplicationError(f'Could not extract camera number: "{raw_file_path}"')
-
+    """New name; CAMERA_NUMBER_PLACEHOLDER if the camera number is unknown"""
     timestamp = get_timestamp_prefix(read_datetime(raw_file_path))
     if timestamp is None:
-        raise ApplicationError(f'Could not extract EXIF timestamp: "{raw_file_path}"')
+        raise ApplicationError("no EXIF timestamp")
 
+    camera_number = get_camera_number(raw_file_path.stem) or CAMERA_NUMBER_PLACEHOLDER
     new_name = f"{timestamp}_{camera_number}{raw_file_path.suffix.lower()}"
     return raw_file_path.with_name(new_name)
 
@@ -176,75 +193,100 @@ def is_existing_other_file(target: Path, source: Path) -> bool:
     return target.exists() and not target.samefile(source)
 
 
+@dataclass
+class RenamePlan:
+    renames: list[tuple[Path, Path]] = field(default_factory=list)
+    # files renamed with a placeholder camera number, or not renamed
+    # (no EXIF timestamp, or a name clash); the other files are still renamed
+    warnings: list[str] = field(default_factory=list)
+
+
 def plan_renames(
     raw_files: list[Path],
     read_datetime: Callable[[Path], str] = read_exif_datetime,
     target_exists: Callable[[Path, Path], bool] = is_existing_other_file,
-) -> tuple[list[tuple[Path, Path]], list[str]]:
+) -> RenamePlan:
     """
-    Work out new names for all files before renaming any of them, so that
-    a problem with any file (no EXIF timestamp, no camera number, a name
-    collision) leaves the whole directory untouched.
-    Returns (source, target) pairs to rename, and problems found.
+    Work out new names for all files before renaming any of them.
+    Files are handled in sorted order: when several files would get the same
+    name, the first one is renamed and the others are skipped.
     """
-    problems: list[str] = []
-    sources_by_target: dict[Path, list[Path]] = {}
+    plan = RenamePlan()
+    sources_by_target: dict[Path, Path] = {}  # renames planned so far
 
-    for f in raw_files:
+    for f in sorted(raw_files):
         try:
             target = get_new_raw_file_path(f, read_datetime)
         except ApplicationError as e:
-            problems.append(str(e))
+            plan.warnings.append(f'Not renamed "{f.name}": {e}')
             continue
-        sources_by_target.setdefault(target, []).append(f)
 
-    renames: list[tuple[Path, Path]] = []
-    for target, sources in sources_by_target.items():
-        if len(sources) > 1:
-            names = ", ".join(f'"{s.name}"' for s in sources)
-            problems.append(
-                f'Files would end up with the same name: {names} -> "{target.name}"'
+        if get_camera_number(f.stem) is None:
+            plan.warnings.append(
+                f'No camera number in "{f.name}",'
+                f' using {CAMERA_NUMBER_PLACEHOLDER}: "{target.name}"'
+            )
+        if target.name == f.name:
+            continue
+        if target in sources_by_target:
+            plan.warnings.append(
+                f'Not renamed "{f.name}": "{target.name}" is the new name'
+                f' of "{sources_by_target[target].name}"'
             )
             continue
-        source = sources[0]
-        if target.name == source.name:
-            continue
-        if target_exists(target, source):
-            problems.append(
-                f'Target file already exists: "{source.name}" -> "{target.name}"'
+        if target_exists(target, f):
+            plan.warnings.append(
+                f'Not renamed "{f.name}": "{target.name}" already exists'
             )
             continue
-        renames.append((source, target))
+        sources_by_target[target] = f
+        plan.renames.append((f, target))
 
-    return sorted(renames), problems
+    return plan
+
+
+def print_warnings(warnings: list[str]) -> None:
+    sys.stdout.flush()
+    for w in warnings:
+        print(f"⚠️ {w}", file=sys.stderr)
 
 
 def rename_all_raw_files(
     read_datetime: Callable[[Path], str] = read_exif_datetime,
-) -> None:
-    """'read_datetime' reads EXIF using exiv2; it can be replaced in tests"""
+) -> int:
+    """
+    Returns the number of warnings.
+    'read_datetime' reads EXIF using exiv2; it can be replaced in tests.
+    """
     raw_dir = get_raw_path()
     print(f'RAW: "{raw_dir}"')
     print("=" * 65)
 
-    renames, problems = plan_renames(get_raw_files(raw_dir), read_datetime)
-    if problems:
-        sys.stdout.flush()
-        for p in problems:
-            print(f"⚠️ {p}", file=sys.stderr)
-        raise ApplicationError(
-            f"{len(problems)} {'problem' if len(problems) == 1 else 'problems'}"
-            " found, no files were renamed"
-        )
-
-    for source, target in renames:
+    plan = plan_renames(get_raw_files(raw_dir), read_datetime)
+    warnings = list(plan.warnings)
+    renamed = 0
+    for source, target in plan.renames:
         # re-check right before renaming: 'Path.rename' silently replaces
         # an existing target on POSIX
         if is_existing_other_file(target, source):
-            raise ApplicationError(f'Target file already exists: "{target}"')
+            warnings.append(
+                f'Not renamed "{source.name}": "{target.name}" already exists'
+            )
+            continue
         print(f"{source.name} -> {target.name}")
         source.rename(target)
-    print("Done")
+        renamed += 1
+
+    print_warnings(warnings)
+    summary = f"{renamed} {pluralize('file', renamed)} renamed"
+    if warnings:
+        summary += f", {len(warnings)} {pluralize('warning', len(warnings))}"
+    print(f"Done ({summary})")
+    return len(warnings)
+
+
+def pluralize(word: str, count: int) -> str:
+    return word if count == 1 else f"{word}s"
 
 
 def main() -> int:
@@ -255,14 +297,14 @@ def main() -> int:
 
     try:
         check_required_tools()
-        rename_all_raw_files()
+        warnings_count = rename_all_raw_files()
     except (ApplicationError, OSError) as e:
         sys.stdout.flush()
         print(f"Error: {e}", file=sys.stderr)
-        return 1
+        return EXIT_CODE_ERROR
     except KeyboardInterrupt:
         return 130
-    return 0
+    return EXIT_CODE_WARNINGS if warnings_count else 0
 
 
 if __name__ == "__main__":

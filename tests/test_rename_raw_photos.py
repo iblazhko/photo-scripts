@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -22,7 +23,7 @@ def fake_reader(timestamps: dict[str, str]):
 
     def read_datetime(path: Path) -> str:
         if path.name not in timestamps:
-            raise rename.ApplicationError(f'Could not extract EXIF timestamp: "{path}"')
+            raise rename.ApplicationError("could not read EXIF timestamp")
         return exiv2_output(timestamps[path.name])
 
     return read_datetime
@@ -76,16 +77,56 @@ class TestGetTimestampPrefix:
         assert rename.get_timestamp_prefix(output) is None
 
 
+class TestInterpretExiv2PrintResult:
+    def result(self, returncode: int, stdout: str = "", stderr: str = ""):
+        return subprocess.CompletedProcess(["exiv2"], returncode, stdout, stderr)
+
+    def test_tag_found(self) -> None:
+        result = self.result(0, PADDED_OUTPUT)
+        assert rename.interpret_exiv2_print_result(result) == PADDED_OUTPUT
+
+    def test_tag_not_found(self) -> None:
+        # exiv2 exits with 1 and prints nothing
+        assert rename.interpret_exiv2_print_result(self.result(1)) == ""
+
+    @pytest.mark.parametrize(
+        ("returncode", "stderr", "details"),
+        [
+            (
+                1,
+                "Exiv2 exception in print action for file x.nef:\n"
+                "Failed to read input data\n",
+                "(Failed to read input data)",
+            ),
+            (
+                255,
+                "x.nef: Failed to open the file\n",
+                "(x.nef: Failed to open the file)",
+            ),
+        ],
+    )
+    def test_file_cannot_be_read(
+        self, returncode: int, stderr: str, details: str
+    ) -> None:
+        with pytest.raises(rename.ApplicationError) as e:
+            rename.interpret_exiv2_print_result(self.result(returncode, "", stderr))
+        assert str(e.value) == f"could not read EXIF timestamp {details}"
+
+
 class TestGetNewRawFilePath:
     def test_builds_name_and_lowercases_extension(self) -> None:
         read = fake_reader({"DSC_1234.NEF": "2024:05:01 10:20:30"})
         new_path = rename.get_new_raw_file_path(Path("raw/DSC_1234.NEF"), read)
         assert new_path == Path("raw/20240501_1020_1234.nef")
 
-    def test_no_camera_number(self) -> None:
-        read = fake_reader({"IMG_1234-2.JPG": "2024:05:01 10:20:30"})
-        with pytest.raises(rename.ApplicationError, match="camera number"):
-            rename.get_new_raw_file_path(Path("IMG_1234-2.JPG"), read)
+    @pytest.mark.parametrize(
+        "file_name",
+        ["IMG_1234-2.JPG", "20250701_0357__hdr.dng", "20140101_0322_15fd.nef"],
+    )
+    def test_no_camera_number(self, file_name: str) -> None:
+        read = fake_reader({file_name: "2024:05:01 10:20:30"})
+        new_path = rename.get_new_raw_file_path(Path(file_name), read)
+        assert new_path.stem == "20240501_1020_0000"
 
     def test_no_timestamp(self) -> None:
         def read(path: Path) -> str:
@@ -95,64 +136,99 @@ class TestGetNewRawFilePath:
             rename.get_new_raw_file_path(Path("DSC_1234.NEF"), read)
 
 
+def same_time(*file_names: str):
+    return fake_reader(dict.fromkeys(file_names, "2024:05:01 10:20:30"))
+
+
 class TestPlanRenames:
+    def plan(self, *file_names: str, existing: tuple[str, ...] = ()):
+        def target_exists(target: Path, source: Path) -> bool:
+            return target.name in existing
+
+        return rename.plan_renames(
+            [Path(n) for n in file_names], same_time(*file_names), target_exists
+        )
+
     def test_renames_raw_and_jpeg_pairs(self) -> None:
-        files = [Path("DSC_1234.JPG"), Path("DSC_1234.NEF")]
-        read = fake_reader({f.name: "2024:05:01 10:20:30" for f in files})
-        renames, problems = rename.plan_renames(files, read, no_existing_files)
-        assert problems == []
-        assert renames == [
+        plan = self.plan("DSC_1234.NEF", "DSC_1234.JPG")
+        assert plan.renames == [
             (Path("DSC_1234.JPG"), Path("20240501_1020_1234.jpg")),
             (Path("DSC_1234.NEF"), Path("20240501_1020_1234.nef")),
         ]
+        assert plan.warnings == []
 
     def test_already_renamed_files_are_left_alone(self) -> None:
-        files = [Path("20240501_1020_1234.nef")]
-        read = fake_reader({files[0].name: "2024:05:01 10:20:30"})
-        assert rename.plan_renames(files, read, no_existing_files) == ([], [])
+        assert self.plan("20240501_1020_1234.nef") == rename.RenamePlan()
 
     def test_extension_only_rename(self) -> None:
-        files = [Path("20240501_1020_1234.NEF")]
-        read = fake_reader({files[0].name: "2024:05:01 10:20:30"})
-        renames, _ = rename.plan_renames(files, read, no_existing_files)
-        assert renames == [(files[0], Path("20240501_1020_1234.nef"))]
+        plan = self.plan("20240501_1020_1234.NEF")
+        assert plan.renames == [
+            (Path("20240501_1020_1234.NEF"), Path("20240501_1020_1234.nef"))
+        ]
 
-    def test_two_cameras_same_minute_and_number(self) -> None:
-        files = [Path("DSC_0042.NEF"), Path("R0000042.NEF")]
-        read = fake_reader({f.name: "2024:05:01 10:20:30" for f in files})
-        renames, problems = rename.plan_renames(files, read, no_existing_files)
-        assert renames == []
-        assert len(problems) == 1
-        assert "same name" in problems[0]
-        assert '"DSC_0042.NEF", "R0000042.NEF"' in problems[0]
+    def test_placeholder_camera_number(self) -> None:
+        plan = self.plan("20250701_0357__hdr.dng", "DSC_0001.NEF")
+        assert plan.renames == [
+            (Path("20250701_0357__hdr.dng"), Path("20240501_1020_0000.dng")),
+            (Path("DSC_0001.NEF"), Path("20240501_1020_0001.nef")),
+        ]
+        assert plan.warnings == [
+            'No camera number in "20250701_0357__hdr.dng",'
+            ' using 0000: "20240501_1020_0000.dng"'
+        ]
 
-    def test_collision_with_already_renamed_file(self) -> None:
-        files = [Path("20240501_1020_0042.nef"), Path("DSC_0042.NEF")]
-        read = fake_reader({f.name: "2024:05:01 10:20:30" for f in files})
-        renames, problems = rename.plan_renames(files, read, no_existing_files)
-        assert renames == []
-        assert "same name" in problems[0]
+    def test_first_of_files_with_the_same_new_name_is_renamed(self) -> None:
+        plan = self.plan("R0000042.NEF", "DSC_0042.NEF", "DSC_0043.NEF")
+        assert plan.renames == [
+            (Path("DSC_0042.NEF"), Path("20240501_1020_0042.nef")),
+            (Path("DSC_0043.NEF"), Path("20240501_1020_0043.nef")),
+        ]
+        assert plan.warnings == [
+            'Not renamed "R0000042.NEF": "20240501_1020_0042.nef"'
+            ' is the new name of "DSC_0042.NEF"'
+        ]
 
-    def test_existing_target_file(self) -> None:
-        files = [Path("DSC_0042.NEF")]
-        read = fake_reader({files[0].name: "2024:05:01 10:20:30"})
-        renames, problems = rename.plan_renames(
-            files, read, target_exists=lambda target, source: True
+    def test_placeholder_names_can_clash(self) -> None:
+        plan = self.plan("IMG_A.JPG", "IMG_B.JPG")
+        assert plan.renames == [(Path("IMG_A.JPG"), Path("20240501_1020_0000.jpg"))]
+        assert len(plan.warnings) == 3  # two placeholders, one clash
+        assert plan.warnings[-1].startswith('Not renamed "IMG_B.JPG"')
+
+    def test_existing_file(self) -> None:
+        plan = self.plan(
+            "DSC_0042.NEF", "DSC_0043.NEF", existing=("20240501_1020_0042.nef",)
         )
-        assert renames == []
-        assert "already exists" in problems[0]
+        assert plan.renames == [(Path("DSC_0043.NEF"), Path("20240501_1020_0043.nef"))]
+        assert plan.warnings == [
+            'Not renamed "DSC_0042.NEF": "20240501_1020_0042.nef" already exists'
+        ]
 
-    def test_reports_all_problems(self) -> None:
-        files = [Path("DSC_0001.NEF"), Path("IMG_1234-2.JPG"), Path("DSC_0003.NEF")]
-        read = fake_reader(
-            {"DSC_0003.NEF": "2024:05:01 10:20:30", "IMG_1234-2.JPG": "x"}
-        )
-        renames, problems = rename.plan_renames(files, read, no_existing_files)
-        assert len(problems) == 2
-        assert any("EXIF timestamp" in p and "DSC_0001.NEF" in p for p in problems)
-        assert any("camera number" in p and "IMG_1234-2.JPG" in p for p in problems)
-        # the caller renames nothing when there are problems
-        assert renames == [(files[2], Path("20240501_1020_0003.nef"))]
+    @pytest.mark.parametrize(
+        ("exiv2_output", "warning"),
+        [
+            # exiv2 prints nothing for a missing tag
+            ("", 'Not renamed "DSC_0001.NEF": no EXIF timestamp'),
+            (
+                "set Exif.Photo.DateTimeOriginal Ascii 0000:00:00",
+                'Not renamed "DSC_0001.NEF": no EXIF timestamp',
+            ),
+            (None, 'Not renamed "DSC_0001.NEF": could not read EXIF timestamp'),
+        ],
+    )
+    def test_files_without_timestamp_are_skipped(
+        self, exiv2_output: str | None, warning: str
+    ) -> None:
+        def read(path: Path) -> str:
+            if path.name == "DSC_0002.NEF":
+                return PADDED_OUTPUT
+            if exiv2_output is None:  # exiv2 failed
+                raise rename.ApplicationError("could not read EXIF timestamp")
+            return exiv2_output
+
+        files = [Path("DSC_0001.NEF"), Path("DSC_0002.NEF")]
+        plan = rename.plan_renames(files, read, no_existing_files)
+        assert plan.renames == [(files[1], Path("20240501_1020_0002.nef"))]
+        assert plan.warnings == [warning]
 
 
 class TestGetRawFiles:
@@ -194,39 +270,68 @@ class TestIsExistingOtherFile:
 
 
 class TestRenameAllRawFiles:
-    def test_renames_files(self, project_dir: Path) -> None:
+    def names(self, directory: Path) -> list[str]:
+        return sorted(f.name for f in directory.iterdir())
+
+    def test_renames_files(self, project_dir: Path, capsys) -> None:
         raw = project_dir / "0_RAW"
         for name in ("DSC_1234.NEF", "DSC_1234.JPG"):
             (raw / name).write_text(name)
-        read = fake_reader(
-            {
-                "DSC_1234.NEF": "2024:05:01 10:20:30",
-                "DSC_1234.JPG": "2024:05:01 10:20:30",
-            }
+        assert (
+            rename.rename_all_raw_files(same_time("DSC_1234.NEF", "DSC_1234.JPG")) == 0
         )
-        rename.rename_all_raw_files(read)
-        assert sorted(f.name for f in raw.iterdir()) == [
-            "20240501_1020_1234.jpg",
-            "20240501_1020_1234.nef",
-        ]
+        assert self.names(raw) == ["20240501_1020_1234.jpg", "20240501_1020_1234.nef"]
         assert (raw / "20240501_1020_1234.nef").read_text() == "DSC_1234.NEF"
+        assert "Done (2 files renamed)" in capsys.readouterr().out
 
-    def test_renames_nothing_if_any_file_has_a_problem(self, project_dir: Path) -> None:
+    def test_best_effort(self, project_dir: Path, capsys) -> None:
         raw = project_dir / "0_RAW"
-        for name in ("DSC_1234.NEF", "DSC_0042.NEF", "R0000042.NEF"):
-            (raw / name).touch()
-        read = fake_reader(
-            dict.fromkeys(
-                ["DSC_1234.NEF", "DSC_0042.NEF", "R0000042.NEF"], "2024:05:01 10:20:30"
-            )
+        names = ["20250701_0357__hdr.dng", "DSC_0042.NEF", "R0000042.NEF"]
+        for name in names:
+            (raw / name).write_text(name)
+        (raw / "20240501_1020_0000.dng").write_text("existing")
+
+        assert (
+            rename.rename_all_raw_files(same_time(*names, "20240501_1020_0000.dng"))
+            == 3
         )
-        with pytest.raises(rename.ApplicationError, match="no files were renamed"):
-            rename.rename_all_raw_files(read)
-        assert sorted(f.name for f in raw.iterdir()) == [
-            "DSC_0042.NEF",
-            "DSC_1234.NEF",
-            "R0000042.NEF",
+
+        assert self.names(raw) == [
+            "20240501_1020_0000.dng",
+            "20240501_1020_0042.nef",
+            "20250701_0357__hdr.dng",  # its new name is taken
+            "R0000042.NEF",  # its new name is DSC_0042.NEF's
         ]
+        assert (raw / "20240501_1020_0000.dng").read_text() == "existing"
+        output = capsys.readouterr()
+        assert "Done (1 file renamed, 3 warnings)" in output.out
+        assert output.err.count("⚠️") == 3
+
+    def test_file_without_timestamp_is_skipped(self, project_dir: Path, capsys) -> None:
+        raw = project_dir / "0_RAW"
+        for name in ("DSC_0001.NEF", "DSC_0002.NEF"):
+            (raw / name).touch()
+        read = fake_reader({"DSC_0002.NEF": "2024:05:01 10:20:30"})
+        assert rename.rename_all_raw_files(read) == 1
+        assert self.names(raw) == ["20240501_1020_0002.nef", "DSC_0001.NEF"]
+        assert 'Not renamed "DSC_0001.NEF"' in capsys.readouterr().err
+
+    def test_target_created_after_planning(
+        self, project_dir: Path, monkeypatch
+    ) -> None:
+        raw = project_dir / "0_RAW"
+        (raw / "DSC_0001.NEF").write_text("new")
+        original_plan = rename.plan_renames
+
+        def plan_then_create_target(*args):
+            plan = original_plan(*args)
+            (raw / "20240501_1020_0001.nef").write_text("created meanwhile")
+            return plan
+
+        monkeypatch.setattr(rename, "plan_renames", plan_then_create_target)
+        assert rename.rename_all_raw_files(same_time("DSC_0001.NEF")) == 1
+        assert (raw / "20240501_1020_0001.nef").read_text() == "created meanwhile"
+        assert (raw / "DSC_0001.NEF").read_text() == "new"
 
     def test_no_raw_directory(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.chdir(tmp_path)
@@ -277,6 +382,28 @@ class TestWithTools:
         assert self.run_main(monkeypatch) == 0
         assert len(list(raw.iterdir())) == 2
 
+    def test_files_without_camera_number(
+        self, project_dir: Path, monkeypatch, capsys
+    ) -> None:
+        raw = project_dir / "0_RAW"
+        for name, timestamp in [
+            ("20140101_0322_15fd.nef", "2014:01:01 03:22:10"),
+            ("20250701_0357__hdr.dng", "2025:07:01 03:57:44"),
+        ]:
+            # the extension is what matters to the script, not the format
+            image = make_image(raw / f"{name}.jpg", 8, 8)
+            set_exif(image, {"Exif.Photo.DateTimeOriginal": timestamp})
+            image.rename(raw / name)
+
+        assert self.run_main(monkeypatch) == rename.EXIT_CODE_WARNINGS
+        assert sorted(f.name for f in raw.iterdir()) == [
+            "20140101_0322_0000.nef",
+            "20250701_0357_0000.dng",
+        ]
+        assert capsys.readouterr().err.count("No camera number") == 2
+        # renamed files keep their names on the next run
+        assert self.run_main(monkeypatch) == 0
+
     def test_file_without_timestamp(
         self, project_dir: Path, monkeypatch, capsys
     ) -> None:
@@ -286,10 +413,17 @@ class TestWithTools:
             {"Exif.Photo.DateTimeOriginal": "2024:05:01 10:20:30"},
         )
         make_image(raw / "DSC_0002.JPG", 8, 8)  # no EXIF
+        (raw / "DSC_0003.NEF").write_text("not an image")  # exiv2 fails
 
-        assert self.run_main(monkeypatch) == 1
-        assert sorted(f.name for f in raw.iterdir()) == ["DSC_0001.JPG", "DSC_0002.JPG"]
-        assert "DSC_0002.JPG" in capsys.readouterr().err
+        assert self.run_main(monkeypatch) == rename.EXIT_CODE_WARNINGS
+        assert sorted(f.name for f in raw.iterdir()) == [
+            "20240501_1020_0001.jpg",
+            "DSC_0002.JPG",
+            "DSC_0003.NEF",
+        ]
+        err = capsys.readouterr().err
+        assert 'Not renamed "DSC_0002.JPG": no EXIF timestamp' in err
+        assert 'Not renamed "DSC_0003.NEF": could not read EXIF timestamp (' in err
 
     def test_read_exif_datetime_reports_exiv2_errors(self, tmp_path: Path) -> None:
         not_an_image = tmp_path / "DSC_0001.NEF"

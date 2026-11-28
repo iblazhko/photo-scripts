@@ -54,7 +54,7 @@ LIBRARY/
 
 ## Script Responsibilities
 
-**`rename-raw-photos.py`** — renames files in `0_RAW/` in-place. Extracts `DateTimeOriginal` from EXIF via `exiv2`, takes the last 4 digits of the original filename as the camera-assigned image number, produces `YYYYMMDD_hhmm_NNNN.ext` (extension lowercased). Must be run from the project directory.
+**`rename-raw-photos.py`** — renames files in `0_RAW/` in-place. Extracts `DateTimeOriginal` from EXIF via `exiv2`, takes the last 4 digits of the original filename as the camera-assigned image number (`0000` with a warning if there are none), produces `YYYYMMDD_hhmm_NNNN.ext` (extension lowercased). Best effort: a file without a readable EXIF timestamp, or whose new name clashes with an existing file or another file's new name, is skipped with a warning (exit code 3); the other files are still renamed. Must be run from the project directory.
 
 **`process-photos-for-export.py`** — converts TIFFs from `1_EDIT/` to JPEGs in `2_EXPORT/`. Pipeline: resize with ImageMagick → add border (sizes are percentages of the resized image's long edge, computed inside the `magick` call via `-set option:…` + `%[fx:…]`) → strip EXIF → copy a curated subset of EXIF tags from the matching OOC JPEG or RAW → apply override rules. Must be run from the project directory. Falls back to `~/Pictures/Library/exif.json` if `--exif` is not specified.
 
