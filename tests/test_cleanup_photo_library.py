@@ -1,3 +1,4 @@
+import dataclasses
 import os
 import stat
 import sys
@@ -36,6 +37,50 @@ def write(path: Path, content: str = "", mode: int | None = None) -> Path:
 
 def mode_of(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
+
+
+class TestFailures:
+    @pytest.mark.parametrize(
+        ("error", "path", "message"),
+        [
+            (
+                PermissionError(13, "Permission denied", Path("P/a.tif")),
+                None,
+                "P/a.tif: Permission denied",
+            ),
+            (
+                FileExistsError(17, "File exists", "a.nef", None, "b.nef"),
+                None,
+                "a.nef -> b.nef: File exists",
+            ),
+            # e.g. 'shutil.rmtree' errors name files relative to their directory
+            (
+                PermissionError(13, "Permission denied", "a.tif"),
+                "P/sub/a.tif",
+                "P/sub/a.tif: Permission denied",
+            ),
+            (OSError("something else"), None, "something else"),
+        ],
+    )
+    def test_describe_os_error(self, error: OSError, path, message: str) -> None:
+        assert cleanup.describe_os_error(error, path) == message
+
+    def test_reported_errors_do_not_stop_processing(self, capsys) -> None:
+        failures = cleanup.Failures()
+        processed = []
+        for name in ("a", "b", "c"):
+            with failures.reported():
+                if name == "b":
+                    raise PermissionError(13, "Permission denied", name)
+                processed.append(name)
+        assert processed == ["a", "c"]
+        assert failures.messages == ["b: Permission denied"]
+        assert "⚠️ b: Permission denied" in capsys.readouterr().err
+
+    def test_other_errors_are_not_caught(self) -> None:
+        failures = cleanup.Failures()
+        with pytest.raises(ValueError), failures.reported():
+            raise ValueError("a bug")
 
 
 class TestPermissionModes:
@@ -332,6 +377,58 @@ class TestCleanupLibrary:
         assert mode_of(project / "a.nef") == 0o444
         assert mode_of(project / "a.xmp") == 0o644
 
+    def test_failed_file_does_not_stop_other_files_and_steps(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        project = make_project(tmp_path / "A")
+        for name in ("a.nef", "b.nef"):
+            write(project / "0_RAW" / name, name, mode=0o644)
+            write(project / name, name, mode=0o644)
+        write(project / "a.xmp", mode=0o600)
+        write(project / "1_EDIT" / "a.tif")
+        original_replace = cleanup.replace_with_hardlink
+
+        def replace_with_hardlink(target: Path, source: Path) -> None:
+            if target.name == "a.nef":
+                raise PermissionError(13, "Permission denied", str(target))
+            original_replace(target, source)
+
+        monkeypatch.setattr(cleanup, "replace_with_hardlink", replace_with_hardlink)
+        options = cleanup.CleanupOptions(True, True, False, True, True, False)
+
+        assert cleanup.cleanup_photo_library(tmp_path, options) == [project]
+        assert not (project / "a.nef").samefile(project / "0_RAW" / "a.nef")
+        assert (project / "b.nef").samefile(project / "0_RAW" / "b.nef")
+        # later steps still run
+        assert mode_of(project / "a.nef") == 0o444
+        assert mode_of(project / "a.xmp") == 0o644
+
+    @pytest.mark.skipif(running_as_root, reason="root can delete any file")
+    def test_undeletable_files(self, tmp_path: Path, capsys) -> None:
+        project = make_project(tmp_path / "A")
+        locked = project / "1_EDIT" / "locked"
+        write(locked / "a.tif")
+        write(project / "1_EDIT" / "b.tif")
+        raw = write(project / "0_RAW" / "a.nef", mode=0o644)
+        locked.chmod(0o555)
+        try:
+            failures = cleanup.cleanup_project(
+                project,
+                dataclasses.replace(ALL_OFF, remove_edits=True, fix_permissions=True),
+                None,
+            )
+        finally:
+            locked.chmod(0o755)
+        assert failures == [
+            f"{locked / 'a.tif'}: Permission denied",
+            f"{locked}: Directory not empty",
+        ]
+        assert sorted(p.name for p in (project / "1_EDIT").rglob("*")) == [
+            "a.tif",
+            "locked",
+        ]
+        assert mode_of(raw) == 0o444  # the next step still ran
+
     def test_dry_run_changes_nothing(self, tmp_path: Path) -> None:
         project = make_project(tmp_path / "A")
         files = [
@@ -358,10 +455,11 @@ class TestCleanupLibrary:
         b = make_project(tmp_path / "B")
         cleaned: list[Path] = []
 
-        def cleanup_project(project: Path, options, hardlinks) -> None:
+        def cleanup_project(project: Path, options, hardlinks) -> list[str]:
             if project == a:
                 raise PermissionError(13, "Permission denied", str(project))
             cleaned.append(project)
+            return []
 
         monkeypatch.setattr(cleanup, "cleanup_project", cleanup_project)
         assert cleanup.cleanup_photo_library(tmp_path, ALL_OFF) == [a]

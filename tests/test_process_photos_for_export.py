@@ -160,19 +160,24 @@ class TestNameSuffixes:
 class TestSelectEditedFiles:
     def test_sorted_by_export_name(self) -> None:
         files = [Path("b.tif"), Path("a-BW.tif"), Path("a_edited.tiff")]
-        assert [f.export_name for f in export.select_edited_files(files)] == [
-            "a",
-            "a-BW",
-            "b",
-        ]
+        selected, warnings = export.select_edited_files(files)
+        assert [f.export_name for f in selected] == ["a", "a-BW", "b"]
+        assert warnings == []
 
-    def test_files_exported_to_the_same_jpeg(self) -> None:
+    def test_files_exported_to_the_same_jpeg_are_skipped(self) -> None:
         files = [Path("X.tif"), Path("X-Enhanced-NR.tiff"), Path("Y.tif")]
-        with pytest.raises(export.ApplicationError) as e:
-            export.select_edited_files(files)
-        assert str(e.value) == (
-            'Ambiguous edited files: "X-Enhanced-NR.tiff", "X.tif" -> "X.jpg"'
-        )
+        selected, warnings = export.select_edited_files(files)
+        assert [f.export_name for f in selected] == ["Y"]
+        assert warnings == [
+            (
+                "X-Enhanced-NR.tiff",
+                'not exported, "X.tif" would also be exported to "X.jpg"',
+            ),
+            (
+                "X.tif",
+                'not exported, "X-Enhanced-NR.tiff" would also be exported to "X.jpg"',
+            ),
+        ]
 
     def test_no_edited_files(self, tmp_path: Path) -> None:
         (tmp_path / "X.jpg").touch()
@@ -592,6 +597,21 @@ class TestWithTools:
             640 + 2 * side,
             480 + 2 * side,
         )
+
+    def test_clashing_edits_do_not_stop_the_export(
+        self, project_dir: Path, monkeypatch, capsys
+    ) -> None:
+        for name in ("X.tif", "X_edited.tif", "Y.tif"):
+            make_image(project_dir / "1_EDIT" / name, 64, 48)
+        set_exif(
+            make_image(project_dir / "0_RAW" / "Y.jpg", 16, 12),
+            {"Exif.Photo.DateTimeOriginal": "2024:05:01 10:20:30"},
+        )
+        assert self.run_main(monkeypatch) == export.EXIT_CODE_WARNINGS
+        assert sorted(f.name for f in (project_dir / "2_EXPORT").iterdir()) == ["Y.jpg"]
+        output = capsys.readouterr()
+        assert "Done (1 file, 2 warnings)" in output.out
+        assert '"X_edited.tif" would also be exported to "X.jpg"' in output.err
 
     def test_missing_metadata_source_is_a_warning(
         self, project_dir: Path, monkeypatch, capsys

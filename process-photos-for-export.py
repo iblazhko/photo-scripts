@@ -33,6 +33,8 @@ suffixes like "-BW" are kept):
 * Basic EXIF metadata is copied from raw / OOC JPEG files to resulting JPEGs
 * EXIF data can be modified using
     [--exif <overrides rules file>] (default=None)
+* Edited files that would be exported to the same JPEG are skipped, with
+    a warning; the other files are exported
 
 Script requires following tools to be installed:
 
@@ -404,7 +406,10 @@ def get_edited_file(source_file: Path) -> EditedFile:
     )
 
 
-def get_edited_files(edit_dir: Path) -> list[EditedFile]:
+def get_edited_files(
+    edit_dir: Path,
+) -> tuple[list[EditedFile], list[tuple[str, str]]]:
+    """Edited files to export, and (file name, warning) for skipped files"""
     source_files = [f for ext in EDIT_FORMATS for f in edit_dir.glob(f"*.{ext}")]
     if not source_files:
         patterns = ", ".join(f'"*.{ext}"' for ext in EDIT_FORMATS)
@@ -412,26 +417,36 @@ def get_edited_files(edit_dir: Path) -> list[EditedFile]:
     return select_edited_files(source_files)
 
 
-def select_edited_files(source_files: list[Path]) -> list[EditedFile]:
+def select_edited_files(
+    source_files: list[Path],
+) -> tuple[list[EditedFile], list[tuple[str, str]]]:
     """
-    Edited files sorted by export name. Files that would be exported to the
-    same JPEG are reported instead of overwriting each other.
+    Edited files sorted by export name, and (file name, warning) for skipped
+    files. Files that would be exported to the same JPEG are all skipped,
+    rather than one of them being picked arbitrarily.
     """
     files_by_export_name: dict[str, list[EditedFile]] = {}
     for f in source_files:
         edited_file = get_edited_file(f)
         files_by_export_name.setdefault(edited_file.export_name, []).append(edited_file)
 
-    conflicts = {n: fs for n, fs in files_by_export_name.items() if len(fs) > 1}
-    if conflicts:
-        details = "; ".join(
-            ", ".join(f'"{f.name}"' for f in sorted(x.source_file for x in fs))
-            + f' -> "{n}.{EXPORT_FORMAT}"'
-            for n, fs in sorted(conflicts.items())
-        )
-        raise ApplicationError(f"Ambiguous edited files: {details}")
-
-    return [fs[0] for _, fs in sorted(files_by_export_name.items())]
+    selected: list[EditedFile] = []
+    warnings: list[tuple[str, str]] = []
+    for export_name, files in sorted(files_by_export_name.items()):
+        if len(files) == 1:
+            selected.append(files[0])
+            continue
+        names = sorted(f.source_file.name for f in files)
+        for name in names:
+            others = ", ".join(f'"{n}"' for n in names if n != name)
+            warnings.append(
+                (
+                    name,
+                    f"not exported, {others} would also be exported"
+                    f' to "{export_name}.{EXPORT_FORMAT}"',
+                )
+            )
+    return selected, warnings
 
 
 def border_size_fx(percent: float, min_size: int, max_size: int | None = None) -> str:
@@ -693,9 +708,10 @@ def process_for_sharing(
     print(f"EXIF overrides : {metadata_options.overrides_file or 'None'}")
     print("=" * 80)
 
-    tiff_files = get_edited_files(locations.edit_dir)
-
-    warnings: list[tuple[str, str]] = []
+    tiff_files, warnings = get_edited_files(locations.edit_dir)
+    sys.stdout.flush()
+    for name, w in warnings:
+        print(f"⚠️ {name}: {w}", file=sys.stderr)
 
     for f in tiff_files:
         if verbose:

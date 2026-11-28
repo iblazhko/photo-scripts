@@ -266,15 +266,20 @@ def rename_all_raw_files(
     warnings = list(plan.warnings)
     renamed = 0
     for source, target in plan.renames:
-        # re-check right before renaming: 'Path.rename' silently replaces
-        # an existing target on POSIX
-        if is_existing_other_file(target, source):
-            warnings.append(
-                f'Not renamed "{source.name}": "{target.name}" already exists'
-            )
+        try:
+            # re-check right before renaming: 'Path.rename' silently replaces
+            # an existing target on POSIX
+            if is_existing_other_file(target, source):
+                warnings.append(
+                    f'Not renamed "{source.name}": "{target.name}" already exists'
+                )
+                continue
+            source.rename(target)
+        except OSError as e:
+            # e.g. the file was removed meanwhile, or is locked (macOS)
+            warnings.append(f'Not renamed "{source.name}": {e.strerror or e}')
             continue
         print(f"{source.name} -> {target.name}")
-        source.rename(target)
         renamed += 1
 
     print_warnings(warnings)

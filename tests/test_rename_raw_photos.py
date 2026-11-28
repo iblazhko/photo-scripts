@@ -333,6 +333,28 @@ class TestRenameAllRawFiles:
         assert (raw / "20240501_1020_0001.nef").read_text() == "created meanwhile"
         assert (raw / "DSC_0001.NEF").read_text() == "new"
 
+    def test_failed_rename_does_not_stop_the_others(
+        self, project_dir: Path, monkeypatch, capsys
+    ) -> None:
+        raw = project_dir / "0_RAW"
+        names = ["DSC_0001.NEF", "DSC_0002.NEF", "DSC_0003.NEF"]
+        for name in names:
+            (raw / name).touch()
+        original_plan = rename.plan_renames
+
+        def plan_then_remove_a_file(*args):
+            plan = original_plan(*args)
+            (raw / "DSC_0002.NEF").unlink()  # e.g. moved away meanwhile
+            return plan
+
+        monkeypatch.setattr(rename, "plan_renames", plan_then_remove_a_file)
+        assert rename.rename_all_raw_files(same_time(*names)) == 1
+        assert self.names(raw) == ["20240501_1020_0001.nef", "20240501_1020_0003.nef"]
+        output = capsys.readouterr()
+        assert 'Not renamed "DSC_0002.NEF": No such file or directory' in output.err
+        assert "DSC_0002.NEF ->" not in output.out
+        assert "Done (2 files renamed, 1 warning)" in output.out
+
     def test_no_raw_directory(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.chdir(tmp_path)
         with pytest.raises(rename.ApplicationError, match="directory not found"):

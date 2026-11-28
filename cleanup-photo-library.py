@@ -32,6 +32,9 @@ All steps except --remove-exports are on by default; each can be turned off
 with the matching --no-... option. Use --dry-run to see what would be done
 without changing anything.
 
+A file that cannot be removed, linked or changed is reported, and the
+script carries on with the other files, steps and projects.
+
 The script requires the following tools to be installed:
 
 * Python 3.12 or newer (`brew install python`)
@@ -66,7 +69,8 @@ import shutil
 import stat
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -94,6 +98,41 @@ class CleanupOptions:
     hardlink_selects: bool
     fix_permissions: bool
     dry_run: bool
+
+
+def describe_os_error(e: OSError, path: str | Path | None = None) -> str:
+    """
+    '<file>: <reason>' instead of e.g. "[Errno 13] ...: PosixPath('...')";
+    'path' replaces the file name in the error, if given
+    """
+    file_name = path if path is not None else e.filename
+    if e.strerror is None or file_name is None:
+        return str(e)
+    files = f"{file_name} -> {e.filename2}" if e.filename2 else f"{file_name}"
+    return f"{files}: {e.strerror}"
+
+
+class Failures:
+    """
+    Errors for individual files: each one is reported, and processing carries
+    on with the other files
+    """
+
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def add(self, e: OSError, path: str | Path | None = None) -> None:
+        message = describe_os_error(e, path)
+        sys.stdout.flush()
+        print(f"{INDENT}⚠️ {message}", file=sys.stderr)
+        self.messages.append(message)
+
+    @contextmanager
+    def reported(self) -> Iterator[None]:
+        try:
+            yield
+        except OSError as e:
+            self.add(e)
 
 
 def get_dry_run_info(dry_run: bool) -> str:
@@ -142,22 +181,33 @@ def find_projects(library_path: Path) -> list[Path]:
     return result
 
 
-def remove_dot_files(project_path: Path, dry_run: bool) -> None:
+def remove_dot_files(
+    project_path: Path, dry_run: bool, failures: Failures | None = None
+) -> None:
+    if failures is None:
+        failures = Failures()
     dry_run_info = get_dry_run_info(dry_run)
     for f in project_path.rglob("._*"):
-        # macOS "._*" metadata entries are files; leave any directory alone
-        if f.is_dir() and not f.is_symlink():
-            continue
-        print(f"{dry_run_info}{INDENT}❌ {f}")
-        if not dry_run:
-            f.unlink()
+        with failures.reported():
+            # macOS "._*" metadata entries are files; leave any directory alone
+            if f.is_dir() and not f.is_symlink():
+                continue
+            print(f"{dry_run_info}{INDENT}❌ {f}")
+            if not dry_run:
+                f.unlink()
 
 
-def remove_subdir_files(project_path: Path, subdir: str, dry_run: bool) -> None:
+def remove_subdir_files(
+    project_path: Path, subdir: str, dry_run: bool, failures: Failures | None = None
+) -> None:
+    if failures is None:
+        failures = Failures()
     dry_run_info = get_dry_run_info(dry_run)
     subdir_path = project_path / subdir
-    if subdir_path.is_dir():
-        for x in subdir_path.iterdir():
+    if not subdir_path.is_dir():
+        return
+    for x in subdir_path.iterdir():
+        with failures.reported():
             if x.is_symlink():
                 # remove the link itself (even a broken one), never what it
                 # points to: 'rmtree' refuses symlinks to directories anyway
@@ -171,7 +221,9 @@ def remove_subdir_files(project_path: Path, subdir: str, dry_run: bool) -> None:
             elif x.is_dir():
                 print(f"{dry_run_info}{INDENT}❌ {x}/")
                 if not dry_run:
-                    shutil.rmtree(x)
+                    # carry on removing the rest of the directory on errors;
+                    # the error itself may name the file relative to its directory
+                    shutil.rmtree(x, onexc=lambda _f, path, e: failures.add(e, path))
 
 
 def get_file_md5_hash(file_path: Path) -> str:
@@ -242,17 +294,23 @@ def replace_with_hardlink(target: Path, source: Path) -> None:
         os.replace(link, target)
 
 
-def hardlink_select_files(project_path: Path, dry_run: bool) -> None:
+def hardlink_select_files(
+    project_path: Path, dry_run: bool, failures: Failures | None = None
+) -> None:
+    if failures is None:
+        failures = Failures()
     dry_run_info = get_dry_run_info(dry_run)
     raw_dir = project_path / PROJECT_RAW_SUBDIR
-    if raw_dir.is_dir():
-        select_files = [
-            x
-            for x in project_path.iterdir()
-            if x.is_file()
-            and not (x.name.startswith(".") or x.is_junction() or x.is_symlink())
-        ]
-        for x in select_files:
+    if not raw_dir.is_dir():
+        return
+    select_files = [
+        x
+        for x in project_path.iterdir()
+        if x.is_file()
+        and not (x.name.startswith(".") or x.is_junction() or x.is_symlink())
+    ]
+    for x in select_files:
+        with failures.reported():
             file_name = x.name
             raw_candidate = raw_dir / file_name
             if raw_candidate.exists() and not x.samefile(raw_candidate):
@@ -314,21 +372,26 @@ def set_file_owner_writable(path: Path, display_path: str, dry_run: bool) -> Non
     update_file_mode(path, owner_writable_mode, display_path, dry_run)
 
 
-def set_files_permissions(project_path: Path, dry_run: bool) -> None:
+def set_files_permissions(
+    project_path: Path, dry_run: bool, failures: Failures | None = None
+) -> None:
+    if failures is None:
+        failures = Failures()
     raw_file_ids: set[tuple[int, int]] = set()
 
     raw_dir = project_path / PROJECT_RAW_SUBDIR
     if raw_dir.is_dir():
         for x in raw_dir.iterdir():
-            if x.is_file():
-                set_file_readonly(x, f"{PROJECT_RAW_SUBDIR}/{x.name}", dry_run)
-                raw_file_ids.add(file_id(x))
+            with failures.reported():
+                if x.is_file():
+                    raw_file_ids.add(file_id(x))
+                    set_file_readonly(x, f"{PROJECT_RAW_SUBDIR}/{x.name}", dry_run)
 
     for x in project_path.iterdir():
-        if x.is_file():
+        with failures.reported():
             # selects hardlinked to 0_RAW share permissions with the raw
             # file, which has already been handled above
-            if file_id(x) in raw_file_ids:
+            if not x.is_file() or file_id(x) in raw_file_ids:
                 continue
             if x.suffix.lower() in SIDECAR_EXTENSIONS:
                 set_file_owner_writable(x, x.name, dry_run)
@@ -340,21 +403,46 @@ def cleanup_project(
     project_path: Path,
     options: CleanupOptions,
     hardlinks: HardlinkSupport | None,
-) -> None:
+) -> list[str]:
+    """
+    Returns errors for files that could not be cleaned up. An error affects
+    only that file: the other files and the remaining steps are processed.
+    """
     dry_run = options.dry_run
-    if options.remove_dotfiles:
-        remove_dot_files(project_path, dry_run)
-    if options.remove_edits:
-        remove_subdir_files(project_path, PROJECT_EDIT_SUBDIR, dry_run)
-    if options.remove_exports:
-        remove_subdir_files(project_path, PROJECT_EXPORT_SUBDIR, dry_run)
-    if hardlinks:
+    failures = Failures()
+
+    def link_selects() -> None:
+        assert hardlinks is not None
         if hardlinks.is_supported(project_path):
-            hardlink_select_files(project_path, dry_run)
+            hardlink_select_files(project_path, dry_run, failures)
         else:
             print(f"{INDENT}⚠️ Cannot create hardlinks here, selects not linked")
+
+    steps: list[Callable[[], None]] = []
+    if options.remove_dotfiles:
+        steps.append(lambda: remove_dot_files(project_path, dry_run, failures))
+    if options.remove_edits:
+        steps.append(
+            lambda: remove_subdir_files(
+                project_path, PROJECT_EDIT_SUBDIR, dry_run, failures
+            )
+        )
+    if options.remove_exports:
+        steps.append(
+            lambda: remove_subdir_files(
+                project_path, PROJECT_EXPORT_SUBDIR, dry_run, failures
+            )
+        )
+    if hardlinks:
+        steps.append(link_selects)
     if options.fix_permissions:
-        set_files_permissions(project_path, dry_run)
+        steps.append(lambda: set_files_permissions(project_path, dry_run, failures))
+
+    for step in steps:
+        # e.g. a directory that cannot be listed: carry on with the next step
+        with failures.reported():
+            step()
+    return failures.messages
 
 
 def cleanup_photo_library(library_path: Path, options: CleanupOptions) -> list[Path]:
@@ -378,12 +466,13 @@ def cleanup_photo_library(library_path: Path, options: CleanupOptions) -> list[P
     for project_dir in find_projects(library_path):
         print(f"{project_dir}:")
         try:
-            cleanup_project(project_dir, options, hardlinks)
+            failures = cleanup_project(project_dir, options, hardlinks)
         except OSError as e:
-            # e.g. a permission problem: report it and carry on with
-            # the remaining projects
-            sys.stdout.flush()
-            print(f"{INDENT}⚠️ {e}", file=sys.stderr)
+            # not expected, as errors are handled per file: report it and
+            # carry on with the remaining projects
+            Failures().add(e)
+            failures = [str(e)]
+        if failures:
             failed_projects.append(project_dir)
         print()
 
