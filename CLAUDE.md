@@ -4,7 +4,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-A collection of three standalone Python CLI scripts for managing a personal photography library. No build system, no tests, no dependencies beyond the standard library and two external tools.
+A collection of three standalone Python CLI scripts for managing a personal photography library. The scripts need Python 3.12+, the standard library and two external tools only; they share no code and are not packaged. `pyproject.toml` exists only for development tooling (uv, pytest, ruff).
+
+## Development
+
+```bash
+uv run pytest                 # all tests
+uv run pytest -m "not tools"  # skip tests that need exiv2 / ImageMagick
+uv run ruff check .
+uv run ruff format .
+```
+
+- Script file names are hyphenated, so tests import them with `load_script()` from `tests/conftest.py`.
+- Test data is generated during the test run (no committed fixtures): plain files in `tmp_path`, images via `magick`, EXIF via `exiv2`. Tests needing those tools are marked `tools` and skipped when the tools are missing.
+- Keep logic in small pure functions that can be unit-tested without the filesystem or external tools (e.g. `normalize_exiv2_command`, `split_name_suffixes`, `plan_renames`, `readonly_mode`). Code that runs `exiv2` takes a replaceable callable (`read_datetime`, `run`) so tests can substitute a fake.
+- Cover known edge cases with unit tests.
 
 ## External Tool Dependencies
 

@@ -1,0 +1,43 @@
+# Development tooling for the scripts in this repository. The scripts
+# themselves are standalone, depend on the standard library only, and are run
+# directly; nothing here is built or installed as a package.
+
+[project]
+name = "photo-scripts"
+version = "0"
+description = "Scripts for managing a photography library"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # import sorting
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+    "SIM", # flake8-simplify
+    "RUF", # ruff-specific rules
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers"]
+markers = [
+    "tools: needs the external exiv2 and/or magick tools; skipped when missing",
+]

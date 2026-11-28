@@ -28,7 +28,7 @@ Resulting file names will look like this:
 Script requires following tools to be installed:
 
 * Exiv2 (`brew install exiv2`)
-* Python, obviously (`brew install python`)
+* Python 3.12 or newer (`brew install python`)
 
 * * *
 
@@ -58,6 +58,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 REQUIRED_TOOLS = ["exiv2"]
@@ -66,8 +67,8 @@ EXIV2_DATETIME_ORIGINAL = "Exif.Photo.DateTimeOriginal"
 
 camera_number_re = re.compile(r"\d{4}")
 
-# matches 'exiv2 -PVk' output, e.g.
-# "set Exif.Photo.DateTimeOriginal Ascii 2024:05:01 10:20:30"
+# matches 'exiv2 -PVk' output, which pads the key and type columns, e.g.
+# "set Exif.Photo.DateTimeOriginal                  Ascii      2024:05:01 10:20:30"
 exiv2_datetime_re = re.compile(
     r"set "
     + re.escape(EXIV2_DATETIME_ORIGINAL)
@@ -109,11 +110,25 @@ def get_raw_files(raw_dir: Path) -> list[Path]:
     return files
 
 
-def construct_new_raw_file_path(raw_file_path: Path) -> Path:
-    camera_number = raw_file_path.stem[-4:]
-    if not camera_number_re.fullmatch(camera_number):
-        raise ApplicationError(f'Could not extract camera number: "{raw_file_path}"')
+def get_camera_number(stem: str) -> str | None:
+    """Image number assigned by the camera: the last 4 digits of the file name"""
+    camera_number = stem[-4:]
+    return camera_number if camera_number_re.fullmatch(camera_number) else None
 
+
+def get_timestamp_prefix(exiv2_output: str) -> str | None:
+    """'YYYYMMDD_hhmm' from 'exiv2 -PVk' output for DateTimeOriginal"""
+    match = exiv2_datetime_re.match(exiv2_output)
+    if not match:
+        return None
+    return (
+        f"{match['year']}{match['month']}{match['day']}"
+        f"_{match['hour']}{match['minute']}"
+    )
+
+
+def read_exif_datetime(raw_file_path: Path) -> str:
+    """'exiv2 -PVk' output for the file's DateTimeOriginal tag"""
     # fmt: off
     exiv2_timestamp = [
         "exiv2",
@@ -130,25 +145,29 @@ def construct_new_raw_file_path(raw_file_path: Path) -> Path:
         errors="replace",
         check=False,
     )
-
-    match = (
-        exiv2_datetime_re.match(exiv2_process.stdout)
-        if exiv2_process.returncode == 0
-        else None
-    )
-    if not match:
+    if exiv2_process.returncode != 0:
         exiv2_error = exiv2_process.stderr.strip()
         details = f" ({exiv2_error.splitlines()[-1]})" if exiv2_error else ""
         raise ApplicationError(
             f'Could not extract EXIF timestamp: "{raw_file_path}"{details}'
         )
+    return exiv2_process.stdout
 
-    new_name = (
-        f"{match['year']}{match['month']}{match['day']}"
-        f"_{match['hour']}{match['minute']}_{camera_number}"
-    )
 
-    return raw_file_path.with_name(f"{new_name}{raw_file_path.suffix.lower()}")
+def get_new_raw_file_path(
+    raw_file_path: Path,
+    read_datetime: Callable[[Path], str] = read_exif_datetime,
+) -> Path:
+    camera_number = get_camera_number(raw_file_path.stem)
+    if camera_number is None:
+        raise ApplicationError(f'Could not extract camera number: "{raw_file_path}"')
+
+    timestamp = get_timestamp_prefix(read_datetime(raw_file_path))
+    if timestamp is None:
+        raise ApplicationError(f'Could not extract EXIF timestamp: "{raw_file_path}"')
+
+    new_name = f"{timestamp}_{camera_number}{raw_file_path.suffix.lower()}"
+    return raw_file_path.with_name(new_name)
 
 
 def is_existing_other_file(target: Path, source: Path) -> bool:
@@ -157,18 +176,23 @@ def is_existing_other_file(target: Path, source: Path) -> bool:
     return target.exists() and not target.samefile(source)
 
 
-def plan_renames(raw_files: list[Path]) -> list[tuple[Path, Path]]:
+def plan_renames(
+    raw_files: list[Path],
+    read_datetime: Callable[[Path], str] = read_exif_datetime,
+    target_exists: Callable[[Path, Path], bool] = is_existing_other_file,
+) -> tuple[list[tuple[Path, Path]], list[str]]:
     """
     Work out new names for all files before renaming any of them, so that
     a problem with any file (no EXIF timestamp, no camera number, a name
     collision) leaves the whole directory untouched.
+    Returns (source, target) pairs to rename, and problems found.
     """
     problems: list[str] = []
     sources_by_target: dict[Path, list[Path]] = {}
 
     for f in raw_files:
         try:
-            target = construct_new_raw_file_path(f)
+            target = get_new_raw_file_path(f, read_datetime)
         except ApplicationError as e:
             problems.append(str(e))
             continue
@@ -185,13 +209,25 @@ def plan_renames(raw_files: list[Path]) -> list[tuple[Path, Path]]:
         source = sources[0]
         if target.name == source.name:
             continue
-        if is_existing_other_file(target, source):
+        if target_exists(target, source):
             problems.append(
                 f'Target file already exists: "{source.name}" -> "{target.name}"'
             )
             continue
         renames.append((source, target))
 
+    return sorted(renames), problems
+
+
+def rename_all_raw_files(
+    read_datetime: Callable[[Path], str] = read_exif_datetime,
+) -> None:
+    """'read_datetime' reads EXIF using exiv2; it can be replaced in tests"""
+    raw_dir = get_raw_path()
+    print(f'RAW: "{raw_dir}"')
+    print("=" * 65)
+
+    renames, problems = plan_renames(get_raw_files(raw_dir), read_datetime)
     if problems:
         sys.stdout.flush()
         for p in problems:
@@ -201,15 +237,6 @@ def plan_renames(raw_files: list[Path]) -> list[tuple[Path, Path]]:
             " found, no files were renamed"
         )
 
-    return sorted(renames)
-
-
-def rename_all_raw_files() -> None:
-    raw_dir = get_raw_path()
-    print(f'RAW: "{raw_dir}"')
-    print("=" * 65)
-
-    renames = plan_renames(get_raw_files(raw_dir))
     for source, target in renames:
         # re-check right before renaming: 'Path.rename' silently replaces
         # an existing target on POSIX

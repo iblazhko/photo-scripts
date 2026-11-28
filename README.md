@@ -192,3 +192,35 @@ Usage example:
 ```bash
 cleanup-photo-library.py $HOME/Pictures/Library
 ```
+
+## Requirements
+
+- Python 3.12 or newer; the scripts use the standard library only
+- [exiv2](https://exiv2.org/) and [ImageMagick](https://imagemagick.org/)
+  (`brew install exiv2 imagemagick`)
+
+## Development
+
+`pyproject.toml` defines development tooling only (pytest, ruff); the scripts
+are not packaged or installed.
+
+With [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv run pytest                 # run all tests
+uv run pytest -m "not tools"  # skip tests that need exiv2 / ImageMagick
+uv run ruff check .           # lint
+uv run ruff format .          # format
+```
+
+With plain pip + venv:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install --group dev
+.venv/bin/pytest
+```
+
+Tests generate their own test data (files, images, EXIF metadata) in
+temporary directories; tests that need exiv2 or ImageMagick are skipped when
+those tools are not installed.

@@ -34,7 +34,7 @@ without changing anything.
 
 The script requires the following tools to be installed:
 
-* Python, obviously (`brew install python`)
+* Python 3.12 or newer (`brew install python`)
 
 * * *
 
@@ -58,6 +58,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
+
 import argparse
 import hashlib
 import os
@@ -65,6 +66,7 @@ import shutil
 import stat
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -283,18 +285,33 @@ def set_file_mode(path: Path, mode: int, display_path: str, dry_run: bool) -> No
         path.chmod(mode)
 
 
-def set_file_readonly(path: Path, display_path: str, dry_run: bool) -> None:
-    """Remove write and execute permissions"""
+def readonly_mode(mode: int) -> int:
+    """'mode' without write and execute permissions"""
+    return mode & ~(WRITE_BITS | EXECUTE_BITS)
+
+
+def owner_writable_mode(mode: int) -> int:
+    """'rw-r--r--': writable by the owner, readable by everyone"""
+    return OWNER_WRITABLE_MODE
+
+
+def update_file_mode(
+    path: Path,
+    new_mode: Callable[[int], int],
+    display_path: str,
+    dry_run: bool,
+) -> None:
     mode = get_permissions(path)
-    if mode & (WRITE_BITS | EXECUTE_BITS):
-        new_mode = mode & ~(WRITE_BITS | EXECUTE_BITS)
-        set_file_mode(path, new_mode, display_path, dry_run)
+    if new_mode(mode) != mode:
+        set_file_mode(path, new_mode(mode), display_path, dry_run)
+
+
+def set_file_readonly(path: Path, display_path: str, dry_run: bool) -> None:
+    update_file_mode(path, readonly_mode, display_path, dry_run)
 
 
 def set_file_owner_writable(path: Path, display_path: str, dry_run: bool) -> None:
-    """Set 'rw-r--r--': writable by the owner, readable by everyone"""
-    if get_permissions(path) != OWNER_WRITABLE_MODE:
-        set_file_mode(path, OWNER_WRITABLE_MODE, display_path, dry_run)
+    update_file_mode(path, owner_writable_mode, display_path, dry_run)
 
 
 def set_files_permissions(project_path: Path, dry_run: bool) -> None:
@@ -386,8 +403,7 @@ SWITCHES: list[tuple[str, bool, str]] = [
     (
         "fix-permissions",
         True,
-        "remove executable flag, make raw files read-only"
-        " and sidecar (XMP) files 644",
+        "remove executable flag, make raw files read-only and sidecar (XMP) files 644",
     ),
     (
         "dry-run",
@@ -417,7 +433,8 @@ def with_current_switch_spellings(argv: list[str]) -> list[str]:
     return result
 
 
-def main() -> int:
+def parse_arguments(argv: list[str]) -> tuple[Path, CleanupOptions]:
+    """Library path and options; exits with a usage message on invalid input"""
     parser = argparse.ArgumentParser(prog="cleanup-photo-library")
     parser.add_argument("library", type=Path, help="photo library path")
     for name, default, help in SWITCHES:
@@ -428,7 +445,7 @@ def main() -> int:
             default=default,
         )
 
-    args = parser.parse_args(with_current_switch_spellings(sys.argv[1:]))
+    args = parser.parse_args(with_current_switch_spellings(argv))
 
     if not args.library.is_dir():
         parser.error(f'photo library directory not found: "{args.library}"')
@@ -441,9 +458,14 @@ def main() -> int:
         fix_permissions=args.fix_permissions,
         dry_run=args.dry_run,
     )
+    return args.library, options
+
+
+def main() -> int:
+    library, options = parse_arguments(sys.argv[1:])
 
     try:
-        failed_projects = cleanup_photo_library(args.library, options)
+        failed_projects = cleanup_photo_library(library, options)
     except OSError as e:
         sys.stdout.flush()
         print(f"Error: {e}", file=sys.stderr)

@@ -38,7 +38,7 @@ Script requires following tools to be installed:
 
 * Imagemagick (`brew install imagemagick`)
 * Exiv2 (`brew install exiv2`)
-* Python, obviously (`brew install python`)
+* Python 3.12 or newer (`brew install python`)
 
 * * *
 
@@ -71,6 +71,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -133,6 +134,10 @@ EXIF_TAGS = [
 
 class ApplicationError(Exception):
     pass
+
+
+# runs a command, like 'subprocess.run'; replaceable in tests
+Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
 @dataclass
@@ -301,20 +306,32 @@ def map_exif_override_rule_from_json(
     )
 
 
-def get_metadata_override_rules(rules_file: Path) -> list[MetadataOverrideRule]:
+def parse_metadata_override_rules(
+    rules_text: str, source: str
+) -> list[MetadataOverrideRule]:
+    """Parse rules from JSON text; 'source' names it in error messages"""
     try:
-        rules_json = json.loads(rules_file.read_text(encoding="utf-8"))
+        rules_json = json.loads(rules_text)
         return [map_exif_override_rule_from_json(x) for x in rules_json["rules"]]
-    except (OSError, ValueError) as e:  # json.JSONDecodeError is a ValueError
+    except ValueError as e:  # json.JSONDecodeError is a ValueError
         raise ApplicationError(
-            f'Could not read EXIF override rules from "{rules_file}": {e}'
+            f'Could not read EXIF override rules from "{source}": {e}'
         ) from e
     # AttributeError/TypeError: e.g. a string or a list where an object is expected
     except (KeyError, TypeError, AttributeError, re.error) as e:
         raise ApplicationError(
-            f'Invalid EXIF override rules in "{rules_file}":'
-            f" {type(e).__name__}: {e}"
+            f'Invalid EXIF override rules in "{source}": {type(e).__name__}: {e}'
         ) from e
+
+
+def get_metadata_override_rules(rules_file: Path) -> list[MetadataOverrideRule]:
+    try:
+        rules_text = rules_file.read_text(encoding="utf-8")
+    except (OSError, ValueError) as e:  # ValueError: not valid UTF-8
+        raise ApplicationError(
+            f'Could not read EXIF override rules from "{rules_file}": {e}'
+        ) from e
+    return parse_metadata_override_rules(rules_text, str(rules_file))
 
 
 def rule_match(exif_tags: list[str], rule: MetadataOverrideRule) -> bool:
@@ -388,19 +405,22 @@ def get_edited_file(source_file: Path) -> EditedFile:
 
 
 def get_edited_files(edit_dir: Path) -> list[EditedFile]:
-    # grouped by export name, so that files that would be exported
-    # to the same JPEG are reported instead of overwriting each other
-    files_by_export_name: dict[str, list[EditedFile]] = {}
-    for ext in EDIT_FORMATS:
-        for f in edit_dir.glob(f"*.{ext}"):
-            edited_file = get_edited_file(f)
-            files_by_export_name.setdefault(edited_file.export_name, []).append(
-                edited_file
-            )
-
-    if not files_by_export_name:
+    source_files = [f for ext in EDIT_FORMATS for f in edit_dir.glob(f"*.{ext}")]
+    if not source_files:
         patterns = ", ".join(f'"*.{ext}"' for ext in EDIT_FORMATS)
         raise ApplicationError(f'No {patterns} files found in "{edit_dir}"')
+    return select_edited_files(source_files)
+
+
+def select_edited_files(source_files: list[Path]) -> list[EditedFile]:
+    """
+    Edited files sorted by export name. Files that would be exported to the
+    same JPEG are reported instead of overwriting each other.
+    """
+    files_by_export_name: dict[str, list[EditedFile]] = {}
+    for f in source_files:
+        edited_file = get_edited_file(f)
+        files_by_export_name.setdefault(edited_file.export_name, []).append(edited_file)
 
     conflicts = {n: fs for n, fs in files_by_export_name.items() if len(fs) > 1}
     if conflicts:
@@ -422,15 +442,9 @@ def border_size_fx(percent: float, min_size: int, max_size: int | None = None) -
     return f"%[fx:{size}]"
 
 
-def convert_tiff_to_jpeg(
-    file: EditedFile,
-    locations: ProjectLocations,
-    resize_options: ResizeOptions,
-    verbose: bool,
+def build_magick_command(
+    source_file: Path, target_file: Path, resize_options: ResizeOptions
 ) -> list[str]:
-    source_file = file.source_file
-    target_file = locations.export_dir / f"{file.export_name}.{EXPORT_FORMAT}"
-
     # fmt: off
     border_options: list[str] = []
     if resize_options.border:
@@ -464,7 +478,7 @@ def convert_tiff_to_jpeg(
             "-extent",      "0x%[fx:h+%[bottom_padding]]",
         ])
 
-    magick = [
+    return [
         "magick",
         "-quiet",
         str(source_file),
@@ -476,6 +490,17 @@ def convert_tiff_to_jpeg(
     ]
     # fmt: on
 
+
+def convert_tiff_to_jpeg(
+    file: EditedFile,
+    locations: ProjectLocations,
+    resize_options: ResizeOptions,
+    verbose: bool,
+) -> list[str]:
+    source_file = file.source_file
+    target_file = locations.export_dir / f"{file.export_name}.{EXPORT_FORMAT}"
+    magick = build_magick_command(source_file, target_file, resize_options)
+
     if verbose:
         print()
         print(shlex.join(magick))
@@ -483,6 +508,22 @@ def convert_tiff_to_jpeg(
     if magick_process.returncode != 0 or not target_file.is_file():
         return [f"Could not convert {source_file.name} to {target_file.name}"]
     return []
+
+
+def normalize_exiv2_command(line: str) -> str:
+    """
+    Normalize one line of 'exiv2 -PVk' output to "set <key> <type> <value>":
+    - 'exiv2 -PVk' pads the key and type to fixed-width columns
+    - values can have trailing whitespace, which 'exiv2 -m' does not accept
+      (workaround for https://github.com/Exiv2/exiv2/issues/2836)
+    Whitespace inside the value is kept as is. Lines that are not 'set'
+    commands (e.g. continuations of multi-line values) are only stripped.
+    """
+    line = line.strip()
+    parts = line.split(maxsplit=3)
+    if len(parts) < 3 or parts[0] != "set":
+        return line
+    return " ".join(parts)
 
 
 def join_exiv2_print_lines(lines: list[str]) -> list[str]:
@@ -493,8 +534,7 @@ def join_exiv2_print_lines(lines: list[str]) -> list[str]:
     """
     commands: list[str] = []
     for line in lines:
-        # '.strip()' is a workaround for https://github.com/Exiv2/exiv2/issues/2836
-        line = line.strip()
+        line = normalize_exiv2_command(line)
         if not line:
             continue
         if line.startswith("set ") or not commands:
@@ -524,33 +564,45 @@ def find_metadata_source_files(directory: Path, pattern: str) -> list[Path]:
     )
 
 
+def metadata_source_pattern(file: EditedFile) -> str:
+    return f"{file.metadata_source_name}*.*"
+
+
+def find_metadata_source(file: EditedFile, locations: ProjectLocations) -> Path | None:
+    # prefer OOC JPEG as metadata source, fall back to RAW or enhanced DNG,
+    # in 0_RAW first, then in the project directory
+    ooc_file = locations.raw_dir / f"{file.metadata_source_name}.{OOC_FORMAT}"
+    if ooc_file.is_file():
+        return ooc_file
+    for directory in (locations.raw_dir, locations.project_dir):
+        candidates = find_metadata_source_files(
+            directory, metadata_source_pattern(file)
+        )
+        if candidates:
+            return candidates[0]
+    return None
+
+
 def copy_metadata(
     file: EditedFile,
     locations: ProjectLocations,
     metadata_options: MetadataOptions,
     verbose: bool,
+    run: Runner = subprocess.run,
 ) -> list[str]:
-    source_file = locations.raw_dir / f"{file.metadata_source_name}.{OOC_FORMAT}"
+    """'run' runs exiv2; it can be replaced in tests"""
     target_file = locations.export_dir / f"{file.export_name}.{EXPORT_FORMAT}"
-
-    # prefer OOC JPEG as metadata source, fall back to RAW or enhanced DNG
-    if not source_file.is_file():
-        pattern = f"{file.metadata_source_name}*.*"
-        matching_raw_files = find_metadata_source_files(locations.raw_dir, pattern)
-        if not matching_raw_files:
-            matching_raw_files = find_metadata_source_files(
-                locations.project_dir, pattern
-            )
-            if not matching_raw_files:
-                return [f'No "{pattern}" files found to copy metadata from']
-        source_file = matching_raw_files[0]
+    source_file = find_metadata_source(file, locations)
+    if source_file is None:
+        pattern = metadata_source_pattern(file)
+        return [f'No "{pattern}" files found to copy metadata from']
 
     exiv2_cleanup = ["exiv2", "rm", str(target_file)]
 
     if verbose:
         print()
         print(shlex.join(exiv2_cleanup))
-    exiv2_cleanup_process = subprocess.run(
+    exiv2_cleanup_process = run(
         exiv2_cleanup, capture_output=True, text=True, check=False
     )
     if exiv2_cleanup_process.returncode != 0:
@@ -565,7 +617,7 @@ def copy_metadata(
     if verbose:
         print()
         print(shlex.join(exiv2_export))
-    exiv2_export_process = subprocess.run(
+    exiv2_export_process = run(
         exiv2_export, capture_output=True, encoding="utf-8", check=False
     )
     if exiv2_export_process.returncode != 0:
@@ -588,7 +640,7 @@ def copy_metadata(
         print(f"{shlex.join(exiv2_import)} <<'EOF'")
         print(exiv2_import_input)
         print("EOF")
-    exiv2_import_process = subprocess.run(
+    exiv2_import_process = run(
         exiv2_import,
         input=exiv2_import_input,
         capture_output=True,
@@ -610,9 +662,7 @@ def copy_metadata(
         exiv2_set = ["exiv2", "-M", command, str(target_file)]
         if verbose:
             print(shlex.join(exiv2_set))
-        exiv2_set_process = subprocess.run(
-            exiv2_set, capture_output=True, text=True, check=False
-        )
+        exiv2_set_process = run(exiv2_set, capture_output=True, text=True, check=False)
         if exiv2_set_process.returncode != 0:
             print_exiv2_error(exiv2_set_process, verbose)
             failed_keys.append(exiv2_command_key(command))
