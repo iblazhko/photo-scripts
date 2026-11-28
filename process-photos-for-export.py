@@ -13,15 +13,18 @@ Assuming following project structure:
         file1.tif
         file1-BW.tif
         file2_edited.tiff
+        file3-Enhanced-NR.tif
     2_EXPORT/
 
 This script will convert TIFFs from 1_EDIT to JPEGs and put them
-into 2_EXPORT (".tif" and ".tiff" extensions are treated the same,
-"_edited" filename suffix is ignored):
+into 2_EXPORT (".tif" and ".tiff" extensions are treated the same;
+"_edited" and "-Enhanced-NR" filename suffixes are removed, variant
+suffixes like "-BW" are kept):
     2_EXPORT/
         file1.jpg
         file1-BW.jpg
         file2.jpg
+        file3.jpg
 
 * Exported files are rescaled to fit small/medium/large export size,
     converted to JPEG [--size large|medium|small] (default=large)
@@ -61,22 +64,37 @@ THE SOFTWARE.
 """
 
 import argparse
-import copy
+import dataclasses
 import json
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 OOC_FORMAT = "jpg"
 EDIT_FORMATS = ["tif", "tiff"]
-EDIT_SUFFIX = "_edited"
+SIDECAR_EXTENSIONS = {".xmp", ".fpxmp", ".rrdata"}
+# File name suffixes of edited files, recognised in any order and combination:
+# - suffixes added by editing applications; removed from exported file names
+STRIPPED_SUFFIXES = ["_edited", "-Enhanced-NR"]
+# - suffixes marking a variant of a photo; kept in exported file names, but
+#   ignored when looking up the original photo to copy metadata from
+VARIANT_SUFFIXES = ["-BW"]
 EXPORT_FORMAT = "jpg"
+
+DEFAULT_EXIF_OVERRIDES_FILE = Path.home() / "Pictures" / "Library" / "exif.json"
 
 INDENT = "  "
 
-EXIT_CODE_WARNINGS = 2
+REQUIRED_TOOLS = ["magick", "exiv2"]
+
+EXIT_CODE_ERROR = 1
+# not 2, which is what argparse uses for invalid command line arguments
+EXIT_CODE_WARNINGS = 3
 
 BORDER_SEPARATOR_DARK_COLOR = "icc-color(gray, 0.6)"
 BORDER_SEPARATOR_LIGHT_COLOR = "icc-color(gray, 0.8)"
@@ -113,10 +131,6 @@ EXIF_TAGS = [
 ]
 
 
-class ArgumentError(Exception):
-    pass
-
-
 class ApplicationError(Exception):
     pass
 
@@ -132,10 +146,12 @@ class ProjectLocations:
 @dataclass
 class EditedFile:
     source_file: Path
-    name: str
+    export_name: str
+    metadata_source_name: str
 
 
-@dataclass
+# presets below are shared module-level instances, hence frozen
+@dataclass(frozen=True)
 class BorderSeparatorOptions:
     """Sizes are percentages of the resized image's long edge"""
 
@@ -143,22 +159,23 @@ class BorderSeparatorOptions:
     size_percent: float
 
 
-@dataclass
+@dataclass(frozen=True)
 class BorderOptions:
     """Sizes are percentages of the resized image's long edge"""
 
     color: str
     size_percent: float
     bottom_padding_percent: float
-    separators: list[BorderSeparatorOptions]
+    separators: tuple[BorderSeparatorOptions, ...]
+    max_size_px: int | None = None  # upper limit for 'size_percent', in pixels
 
 
-@dataclass
+@dataclass(frozen=True)
 class ResizeOptions:
     image_width: int
     image_height: int
-    border: BorderOptions
     quality: int
+    border: BorderOptions | None = None
 
 
 @dataclass
@@ -169,114 +186,114 @@ class ExifTag:
 
 
 @dataclass
-class MetadataOptions:
-    overrides_file: Path | None
-
-
-@dataclass
 class MetadataOverrideRule:
-    pattern: ExifTag
+    pattern: re.Pattern[str] | None  # None: rule always applies
     tags: list[ExifTag]
 
 
 @dataclass
-class ExportOptions:
-    resize: ResizeOptions
-    metadata: MetadataOptions
+class MetadataOptions:
+    overrides_file: Path | None
+    override_rules: list[MetadataOverrideRule]
 
 
-def pluralize(word, count):
+def check_required_tools() -> None:
+    missing = [t for t in REQUIRED_TOOLS if shutil.which(t) is None]
+    if missing:
+        raise ApplicationError(f"Required tools not found: {', '.join(missing)}")
+
+
+def pluralize(word: str, count: int) -> str:
     return word if count == 1 else f"{word}s"
 
 
-def get_border_options(size: str) -> BorderOptions:
-    match size:
-        case "large":
-            return BorderOptions(
-                BORDER_COLOR,
-                5.0,
-                1.0,
-                [
-                    BorderSeparatorOptions(BORDER_SEPARATOR_LIGHT_COLOR, 0.1),
-                    BorderSeparatorOptions(BORDER_SEPARATOR_DARK_COLOR, 0.1),
-                ],
-            )
-        case "medium":
-            return BorderOptions(
-                BORDER_COLOR,
-                1.5,
-                0,
-                [
-                    BorderSeparatorOptions(BORDER_SEPARATOR_LIGHT_COLOR, 0.075),
-                    BorderSeparatorOptions(BORDER_SEPARATOR_DARK_COLOR, 0.075),
-                ],
-            )
-        case "small":
-            return BorderOptions(
-                BORDER_COLOR,
-                0.05,
-                0,
-                [
-                    BorderSeparatorOptions(BORDER_SEPARATOR_LIGHT_COLOR, 0.025),
-                    BorderSeparatorOptions(BORDER_SEPARATOR_DARK_COLOR, 0.025),
-                ],
-            )
-        case "none":
-            return None
-        case _:
-            raise ArgumentError(f"Border option '{size}' is not supported")
-
-
-def get_resize_options(size: str, border: BorderOptions) -> ResizeOptions:
-    match size:
-        case "x-large":
-            return ResizeOptions(
-                6000,
-                4500,
-                border,
-                99,
-            )
-        case "large":
-            return ResizeOptions(
-                4000,
-                3500,
-                border,
-                99,
-            )
-        case "medium":
-            return ResizeOptions(
-                2000,
-                1500,
-                border,
-                97,
-            )
-        case "small":
-            return ResizeOptions(
-                900,
-                800,
-                border,
-                95,
-            )
-        case _:
-            raise ArgumentError(f"Resize option '{size}' is not supported")
-
-
-def get_metadata_options(overrides_rules_file: str):
-    return MetadataOptions(Path(overrides_rules_file) if overrides_rules_file else None)
-
-
-def map_exif_tag_from_json(tag_json: object) -> ExifTag:
-    return ExifTag(
-        tag_json["tag"],
-        tag_json["value"],
-        tag_json["value_type"] if "value_type" in tag_json else "Ascii",
+def border_separators(size_percent: float) -> tuple[BorderSeparatorOptions, ...]:
+    return (
+        BorderSeparatorOptions(BORDER_SEPARATOR_LIGHT_COLOR, size_percent),
+        BorderSeparatorOptions(BORDER_SEPARATOR_DARK_COLOR, size_percent),
     )
 
 
-def map_exif_override_rule_from_json(rule_json: object) -> MetadataOverrideRule:
+# keys are the '--border' choices
+BORDER_PRESETS: dict[str, BorderOptions | None] = {
+    "large": BorderOptions(
+        BORDER_COLOR,
+        size_percent=5.0,
+        bottom_padding_percent=1.0,
+        separators=border_separators(0.1),
+    ),
+    "medium": BorderOptions(
+        BORDER_COLOR,
+        size_percent=1.5,
+        bottom_padding_percent=0,
+        separators=border_separators(0.075),
+    ),
+    # a hairline: 1-2px at any export size
+    "small": BorderOptions(
+        BORDER_COLOR,
+        size_percent=0.05,
+        bottom_padding_percent=0,
+        separators=border_separators(0.025),
+        max_size_px=2,
+    ),
+    "none": None,
+}
+
+# keys are the '--size' choices; border is set from '--border'
+SIZE_PRESETS: dict[str, ResizeOptions] = {
+    "x-large": ResizeOptions(image_width=6000, image_height=4500, quality=99),
+    "large": ResizeOptions(image_width=4000, image_height=3500, quality=99),
+    "medium": ResizeOptions(image_width=2000, image_height=1500, quality=97),
+    "small": ResizeOptions(image_width=900, image_height=800, quality=95),
+}
+
+
+def get_resize_options(size: str, border: str) -> ResizeOptions:
+    return dataclasses.replace(SIZE_PRESETS[size], border=BORDER_PRESETS[border])
+
+
+def get_metadata_options(overrides_rules_file: Path | None) -> MetadataOptions:
+    if overrides_rules_file:
+        overrides_file = overrides_rules_file
+        if not overrides_file.is_file():
+            raise ApplicationError(
+                f'EXIF override rules file not found: "{overrides_file}"'
+            )
+    elif DEFAULT_EXIF_OVERRIDES_FILE.is_file():
+        overrides_file = DEFAULT_EXIF_OVERRIDES_FILE
+    else:
+        return MetadataOptions(None, [])
+
+    return MetadataOptions(overrides_file, get_metadata_override_rules(overrides_file))
+
+
+def map_exif_tag_from_json(tag_json: dict[str, Any]) -> ExifTag:
+    return ExifTag(
+        tag_json["tag"],
+        tag_json["value"],
+        tag_json.get("value_type", "Ascii"),
+    )
+
+
+def compile_rule_pattern(pattern: ExifTag) -> re.Pattern[str]:
+    # matches 'exiv2 -PVk' output lines, e.g.
+    # "set Exif.Photo.LensModel Ascii Leica M 28mm f/2.8"
+    k = re.escape(pattern.key)
+    v = pattern.value  # a regular expression
+    try:
+        re.compile(v)
+    except re.error as e:
+        # report the position within the rule's value, not the full pattern
+        raise re.error(f"{pattern.key} pattern {v!r}: {e}") from e
+    return re.compile(f".*{k}.*{v}.*", re.IGNORECASE)
+
+
+def map_exif_override_rule_from_json(
+    rule_json: dict[str, Any],
+) -> MetadataOverrideRule:
     return MetadataOverrideRule(
         (
-            map_exif_tag_from_json(rule_json["pattern"])
+            compile_rule_pattern(map_exif_tag_from_json(rule_json["pattern"]))
             if "pattern" in rule_json
             else None
         ),
@@ -285,34 +302,35 @@ def map_exif_override_rule_from_json(rule_json: object) -> MetadataOverrideRule:
 
 
 def get_metadata_override_rules(rules_file: Path) -> list[MetadataOverrideRule]:
-    if rules_file.is_file():
-        rules_json = json.loads(rules_file.read_text())
+    try:
+        rules_json = json.loads(rules_file.read_text(encoding="utf-8"))
         return [map_exif_override_rule_from_json(x) for x in rules_json["rules"]]
-    else:
-        return []
+    except (OSError, ValueError) as e:  # json.JSONDecodeError is a ValueError
+        raise ApplicationError(
+            f'Could not read EXIF override rules from "{rules_file}": {e}'
+        ) from e
+    # AttributeError/TypeError: e.g. a string or a list where an object is expected
+    except (KeyError, TypeError, AttributeError, re.error) as e:
+        raise ApplicationError(
+            f'Invalid EXIF override rules in "{rules_file}":'
+            f" {type(e).__name__}: {e}"
+        ) from e
 
 
 def rule_match(exif_tags: list[str], rule: MetadataOverrideRule) -> bool:
-    if rule.pattern:
-        k = rule.pattern.key.replace(".", "\\.")
-        v = rule.pattern.value
-        p = re.compile(f".*{k}.*{v}.*", re.IGNORECASE)
-        return next((True for t in exif_tags if p.match(t)), False)
-    else:
-        return True
+    return rule.pattern is None or any(rule.pattern.match(t) for t in exif_tags)
 
 
-def append_metadata_overrides(exif_tags: list[str], metadata_options: MetadataOptions):
-    rules = get_metadata_override_rules(metadata_options.overrides_file)
-    if rules:
-        new_tags = copy.deepcopy(exif_tags)
-        for rule in rules:
-            if rule_match(exif_tags, rule):
-                for t in rule.tags:
-                    new_tags.extend([f"set {t.key} {t.value_type} {t.value}"])
-        return new_tags
-    else:
-        return exif_tags
+def append_metadata_overrides(
+    exif_tags: list[str], metadata_options: MetadataOptions
+) -> list[str]:
+    # rules are matched against the original tags only, so one rule's
+    # overrides cannot trigger another rule
+    new_tags = list(exif_tags)
+    for rule in metadata_options.override_rules:
+        if rule_match(exif_tags, rule):
+            new_tags.extend(f"set {t.key} {t.value_type} {t.value}" for t in rule.tags)
+    return new_tags
 
 
 def get_project_locations() -> ProjectLocations:
@@ -328,41 +346,80 @@ def get_project_locations() -> ProjectLocations:
     if not edit_dir.is_dir():
         raise ApplicationError(f'Edited images directory not found: "{edit_dir}"')
 
-    if not export_dir.is_dir():
-        export_dir.mkdir()
-        if not export_dir.is_dir():
-            raise ApplicationError(
-                f'Exported images directory not found: "{export_dir}"'
-            )
+    try:
+        export_dir.mkdir(exist_ok=True)
+    except OSError as e:
+        raise ApplicationError(
+            f'Could not create exported images directory "{export_dir}": {e.strerror}'
+        ) from e
 
     return ProjectLocations(project_dir, raw_dir, edit_dir, export_dir)
 
 
+def split_name_suffixes(name: str) -> tuple[str, list[str]]:
+    """
+    Remove known suffixes from the end of 'name', one at a time, in any order.
+    Returns the base name and the variant suffixes, in their original order:
+    "file1-Enhanced-NR-BW_edited" -> ("file1", ["-BW"])
+    """
+    variants: list[str] = []
+    while suffix := next(
+        (
+            s
+            for s in STRIPPED_SUFFIXES + VARIANT_SUFFIXES
+            # never strip the whole name
+            if name.endswith(s) and name != s
+        ),
+        None,
+    ):
+        name = name.removesuffix(suffix)
+        if suffix in VARIANT_SUFFIXES:
+            variants.insert(0, suffix)
+    return name, variants
+
+
+def get_edited_file(source_file: Path) -> EditedFile:
+    base_name, variant_suffixes = split_name_suffixes(source_file.stem)
+    return EditedFile(
+        source_file,
+        export_name=base_name + "".join(variant_suffixes),
+        metadata_source_name=base_name,
+    )
+
+
 def get_edited_files(edit_dir: Path) -> list[EditedFile]:
-    files_by_name: dict[str, list[Path]] = {}
+    # grouped by export name, so that files that would be exported
+    # to the same JPEG are reported instead of overwriting each other
+    files_by_export_name: dict[str, list[EditedFile]] = {}
     for ext in EDIT_FORMATS:
         for f in edit_dir.glob(f"*.{ext}"):
-            name = f.stem.removesuffix(EDIT_SUFFIX)
-            files_by_name.setdefault(name, []).append(f)
+            edited_file = get_edited_file(f)
+            files_by_export_name.setdefault(edited_file.export_name, []).append(
+                edited_file
+            )
 
-    if not files_by_name:
+    if not files_by_export_name:
         patterns = ", ".join(f'"*.{ext}"' for ext in EDIT_FORMATS)
         raise ApplicationError(f'No {patterns} files found in "{edit_dir}"')
 
-    conflicts = {n: fs for n, fs in files_by_name.items() if len(fs) > 1}
+    conflicts = {n: fs for n, fs in files_by_export_name.items() if len(fs) > 1}
     if conflicts:
         details = "; ".join(
-            ", ".join(f'"{f.name}"' for f in sorted(fs))
-            for _, fs in sorted(conflicts.items())
+            ", ".join(f'"{f.name}"' for f in sorted(x.source_file for x in fs))
+            + f' -> "{n}.{EXPORT_FORMAT}"'
+            for n, fs in sorted(conflicts.items())
         )
         raise ApplicationError(f"Ambiguous edited files: {details}")
 
-    return [EditedFile(fs[0], n) for n, fs in sorted(files_by_name.items())]
+    return [fs[0] for _, fs in sorted(files_by_export_name.items())]
 
 
-def border_size_fx(percent: float, min_size: int) -> str:
+def border_size_fx(percent: float, min_size: int, max_size: int | None = None) -> str:
     """ImageMagick expression for a size as a percentage of the long edge"""
-    return f"%[fx:max({min_size},round(max(w,h)*{percent:g}/100))]"
+    size = f"max({min_size},round(max(w,h)*{percent:g}/100))"
+    if max_size is not None:
+        size = f"min({max_size},{size})"
+    return f"%[fx:{size}]"
 
 
 def convert_tiff_to_jpeg(
@@ -371,13 +428,11 @@ def convert_tiff_to_jpeg(
     resize_options: ResizeOptions,
     verbose: bool,
 ) -> list[str]:
-    target_normalized_name = file.name.removesuffix("-Enhanced-NR")
-
     source_file = file.source_file
-    target_file = locations.export_dir / f"{target_normalized_name}.{EXPORT_FORMAT}"
+    target_file = locations.export_dir / f"{file.export_name}.{EXPORT_FORMAT}"
 
     # fmt: off
-    border_options = []
+    border_options: list[str] = []
     if resize_options.border:
         # All sizes are computed from the resized image, before any border
         # is added, and stored as ImageMagick options for later reference
@@ -390,7 +445,8 @@ def convert_tiff_to_jpeg(
                 "-set", f"option:{name}", border_size_fx(s.size_percent, 1),
             ])
         border_options.extend([
-            "-set", "option:border_size", border_size_fx(b.size_percent, 1),
+            "-set", "option:border_size",
+                border_size_fx(b.size_percent, 1, b.max_size_px),
             "-set", "option:bottom_padding",
                 border_size_fx(b.bottom_padding_percent, 0),
         ])
@@ -422,7 +478,7 @@ def convert_tiff_to_jpeg(
 
     if verbose:
         print()
-        print(" ".join(magick))
+        print(shlex.join(magick))
     magick_process = subprocess.run(magick, check=False)
     if magick_process.returncode != 0 or not target_file.is_file():
         return [f"Could not convert {source_file.name} to {target_file.name}"]
@@ -435,7 +491,7 @@ def join_exiv2_print_lines(lines: list[str]) -> list[str]:
     newline spills onto following lines that are not valid 'exiv2 -m'
     commands. Join such continuation lines to the preceding 'set' command.
     """
-    commands = []
+    commands: list[str] = []
     for line in lines:
         # '.strip()' is a workaround for https://github.com/Exiv2/exiv2/issues/2836
         line = line.strip()
@@ -453,9 +509,19 @@ def exiv2_command_key(command: str) -> str:
     return parts[1] if len(parts) > 1 else command
 
 
-def print_exiv2_error(process: subprocess.CompletedProcess, verbose: bool):
+def print_exiv2_error(process: subprocess.CompletedProcess[str], verbose: bool) -> None:
     if verbose and process.stderr:
         print(process.stderr.rstrip(), file=sys.stderr)
+
+
+def find_metadata_source_files(directory: Path, pattern: str) -> list[Path]:
+    # sidecars (e.g. "file.xmp", "file.nef.xmp") match the pattern too,
+    # but carry no camera EXIF data
+    return sorted(
+        f
+        for f in directory.glob(pattern)
+        if f.is_file() and f.suffix.lower() not in SIDECAR_EXTENSIONS
+    )
 
 
 def copy_metadata(
@@ -464,21 +530,18 @@ def copy_metadata(
     metadata_options: MetadataOptions,
     verbose: bool,
 ) -> list[str]:
-    source_normalized_name = file.name.removesuffix("-BW").removesuffix(
-        "-Enhanced-NR"
-    )
-    target_normalized_name = file.name.removesuffix("-Enhanced-NR")
-
-    source_file = locations.raw_dir / f"{source_normalized_name}.{OOC_FORMAT}"
-    target_file = locations.export_dir / f"{target_normalized_name}.{EXPORT_FORMAT}"
+    source_file = locations.raw_dir / f"{file.metadata_source_name}.{OOC_FORMAT}"
+    target_file = locations.export_dir / f"{file.export_name}.{EXPORT_FORMAT}"
 
     # prefer OOC JPEG as metadata source, fall back to RAW or enhanced DNG
     if not source_file.is_file():
-        pattern = f"{source_normalized_name}*.*"
-        matching_raw_files = sorted(locations.raw_dir.glob(pattern))
-        if not any(matching_raw_files):
-            matching_raw_files = sorted(locations.project_dir.glob(pattern))
-            if not any(matching_raw_files):
+        pattern = f"{file.metadata_source_name}*.*"
+        matching_raw_files = find_metadata_source_files(locations.raw_dir, pattern)
+        if not matching_raw_files:
+            matching_raw_files = find_metadata_source_files(
+                locations.project_dir, pattern
+            )
+            if not matching_raw_files:
                 return [f'No "{pattern}" files found to copy metadata from']
         source_file = matching_raw_files[0]
 
@@ -486,7 +549,7 @@ def copy_metadata(
 
     if verbose:
         print()
-        print(" ".join(exiv2_cleanup))
+        print(shlex.join(exiv2_cleanup))
     exiv2_cleanup_process = subprocess.run(
         exiv2_cleanup, capture_output=True, text=True, check=False
     )
@@ -494,14 +557,14 @@ def copy_metadata(
         print_exiv2_error(exiv2_cleanup_process, verbose)
         return [f"Could not clean metadata for {target_file.name}"]
 
-    exiv2_tags_options = []
+    exiv2_tags_options: list[str] = []
     for x in EXIF_TAGS:
         exiv2_tags_options.extend(["-K", x])
     exiv2_export = ["exiv2", "-PVk", *exiv2_tags_options, str(source_file)]
 
     if verbose:
         print()
-        print(" ".join(exiv2_export))
+        print(shlex.join(exiv2_export))
     exiv2_export_process = subprocess.run(
         exiv2_export, capture_output=True, encoding="utf-8", check=False
     )
@@ -518,12 +581,13 @@ def copy_metadata(
 
     exiv2_import_input = "\n".join(exif_tags)
 
+    exiv2_import = ["exiv2", "-m-", str(target_file)]
     if verbose:
         print()
-        print(f"exiv2 -m- {target_file} <<EOF")
+        # quoted 'EOF': the shell passes the here-document through as-is
+        print(f"{shlex.join(exiv2_import)} <<'EOF'")
         print(exiv2_import_input)
         print("EOF")
-    exiv2_import = ["exiv2", "-m-", str(target_file)]
     exiv2_import_process = subprocess.run(
         exiv2_import,
         input=exiv2_import_input,
@@ -541,11 +605,11 @@ def copy_metadata(
         print()
         print("Bulk metadata import failed, retrying tag by tag")
 
-    failed_keys = []
+    failed_keys: list[str] = []
     for command in exif_tags:
         exiv2_set = ["exiv2", "-M", command, str(target_file)]
         if verbose:
-            print(f"exiv2 -M '{command}' {target_file}")
+            print(shlex.join(exiv2_set))
         exiv2_set_process = subprocess.run(
             exiv2_set, capture_output=True, text=True, check=False
         )
@@ -562,11 +626,6 @@ def process_for_sharing(
     metadata_options: MetadataOptions,
     verbose: bool,
 ) -> int:
-    if not metadata_options.overrides_file:
-        default_exif_json = Path.home() / "Pictures" / "Library" / "exif.json"
-        if default_exif_json.is_file():
-            metadata_options.overrides_file = default_exif_json
-
     print(f'PROJECT        : "{locations.project_dir}"')
     print(f'RAW            : "{locations.raw_dir}"')
     print(f'EDIT           : "{locations.edit_dir}"')
@@ -615,23 +674,23 @@ def process_for_sharing(
     return len(warnings)
 
 
-if __name__ == "__main__":
+def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--size",
         type=str,
-        choices=["x-large", "large", "medium", "small"],
+        choices=SIZE_PRESETS.keys(),
         help="exported image size",
         default="large",
     )
     parser.add_argument(
         "--border",
         type=str,
-        choices=["large", "medium", "small", "none"],
+        choices=BORDER_PRESETS.keys(),
         help="border size",
         default="medium",
     )
-    parser.add_argument("--exif", type=str, help="EXIF override rules file")
+    parser.add_argument("--exif", type=Path, help="EXIF override rules file")
     parser.add_argument(
         "--verbose",
         action="store_true",
@@ -640,13 +699,24 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    locations = get_project_locations()
-    border_options = get_border_options(args.border)
-    resize_options = get_resize_options(args.size, border_options)
-    metadata_options = get_metadata_options(args.exif)
+    try:
+        check_required_tools()
+        locations = get_project_locations()
+        resize_options = get_resize_options(args.size, args.border)
+        metadata_options = get_metadata_options(args.exif)
 
-    warnings_count = process_for_sharing(
-        locations, resize_options, metadata_options, args.verbose
-    )
-    if warnings_count:
-        sys.exit(EXIT_CODE_WARNINGS)
+        warnings_count = process_for_sharing(
+            locations, resize_options, metadata_options, args.verbose
+        )
+    except (ApplicationError, OSError) as e:
+        sys.stdout.flush()
+        print(f"Error: {e}", file=sys.stderr)
+        return EXIT_CODE_ERROR
+    except KeyboardInterrupt:
+        return 130
+
+    return EXIT_CODE_WARNINGS if warnings_count else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

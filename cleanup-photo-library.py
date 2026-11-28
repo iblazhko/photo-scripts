@@ -1,28 +1,38 @@
 #!/usr/bin/env python3
 
-"""Remove temporary files and reduce disk usage
+"""Remove temporary files and reduce disk usage of a photo library
 
-Assuming following library structure:
+Assumes the following library structure:
     Library/
         YYYY-MM-DD <Description>/
-            0_RAW/     -- raw files from camera, renamed with rename-raw-photos.py
+            0_RAW/     -- raw files from the camera, renamed with rename-raw-photos.py
                 yyyymmdd_hhmm_nnnn.jpg
                 yyyymmdd_hhmm_nnnn.raw
-            1_EDIT/    -- edits from Lightroom/Darktable exported as full-sized TIFFs
-            2_EXPORT/  -- not used by this script
-            yyyymmdd_hhmm_nnnn.raw
-            yyyymmdd_hhmm_nnnn.raw -- raw files selected for edit; copied from 0_RAW
+            1_EDIT/    -- edits from Lightroom/Darktable, exported as full-size TIFFs
+            2_EXPORT/  -- JPEGs produced by process-photos-for-export.py
+            yyyymmdd_hhmm_nnnn.raw  -- raw files selected for editing, copied from 0_RAW
+            yyyymmdd_hhmm_nnnn.xmp  -- sidecar files written by the editing application
 
-This script can perfom following cleanups:
-* remove edits from `YYYY-MM-DD <Description>/1_EDIT` - these files can
-  always be re-exported from editing application
-* remove images from `YYYY-MM-DD <Description>/2_EXPORT` - can be useful
-  if files have been copied already elsewhere, e.g. to an online gallery
-* use hard links for RAW selects in `YYYY-MM-DD <Description>`
-  (link them to corresponding files in `YYYY-MM-DD <Description>/0_RAW`)
-  to save disk space.
+Projects are directories containing any of 0_RAW, 1_EDIT or 2_EXPORT; they
+can be at any depth within the library. Hidden directories are skipped.
 
-Script requires following tools to be installed:
+For each project, this script can:
+* remove macOS `._*` metadata files (--remove-dotfiles)
+* remove edits from `1_EDIT` (--remove-edits); these can always be
+  re-exported from the editing application
+* remove images from `2_EXPORT` (--remove-exports, off by default); useful
+  once they have been copied elsewhere, e.g. to an online gallery
+* replace raw selects in the project directory with hard links to the
+  identical files in `0_RAW`, to save disk space (--hardlink-selects);
+  selects whose content differs are reported and left alone
+* fix file permissions (--fix-permissions): remove the executable bit, make
+  raw files read-only, and make sidecar files (.xmp, .fpxmp, .rrdata) 644
+
+All steps except --remove-exports are on by default; each can be turned off
+with the matching --no-... option. Use --dry-run to see what would be done
+without changing anything.
+
+The script requires the following tools to be installed:
 
 * Python, obviously (`brew install python`)
 
@@ -52,54 +62,107 @@ import argparse
 import hashlib
 import os
 import shutil
+import stat
+import sys
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 PROJECT_RAW_SUBDIR = "0_RAW"
 PROJECT_EDIT_SUBDIR = "1_EDIT"
 PROJECT_EXPORT_SUBDIR = "2_EXPORT"
+PROJECT_SUBDIRS = {PROJECT_RAW_SUBDIR, PROJECT_EDIT_SUBDIR, PROJECT_EXPORT_SUBDIR}
 INDENT = "    "
-FILE_RW_MASK = 0o000666
+
+# editing apps' sidecar files, which have to stay writable
+SIDECAR_EXTENSIONS = {".xmp", ".fpxmp", ".rrdata"}
+
+# permission bits for user, group and others
+READ_BITS = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH  # 0o444
+WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH  # 0o222
+EXECUTE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH  # 0o111
+OWNER_WRITABLE_MODE = READ_BITS | stat.S_IWUSR  # 0o644, for sidecars
 
 
-class ApplicationError(Exception):
-    pass
+@dataclass(frozen=True)
+class CleanupOptions:
+    remove_dotfiles: bool
+    remove_edits: bool
+    remove_exports: bool
+    hardlink_selects: bool
+    fix_permissions: bool
+    dry_run: bool
 
 
-def get_dry_run_info(dry_run: bool):
+def get_dry_run_info(dry_run: bool) -> str:
     if dry_run:
         return "ℹ️"  # noqa: RUF001
     else:
         return ""
 
 
+def file_id(path: Path) -> tuple[int, int]:
+    """Identifies a file or directory regardless of links pointing to it"""
+    st = path.stat()
+    return (st.st_dev, st.st_ino)
+
+
 def find_projects(library_path: Path) -> list[Path]:
-    result = []
-    subdirs = [x for x in library_path.iterdir() if x.is_dir()]
-    if any(
-        x.name in {PROJECT_RAW_SUBDIR, PROJECT_EDIT_SUBDIR, PROJECT_EXPORT_SUBDIR}
-        for x in subdirs
-    ):
-        result.extend([library_path])
-    else:
-        for x in subdirs:
-            result.extend(find_projects(x))
+    result: list[Path] = []
+    visited: set[tuple[int, int]] = set()
+
+    def visit(path: Path) -> None:
+        # guards against symlink loops, and against visiting the same
+        # directory twice when it is linked from several places
+        path_id = file_id(path)
+        if path_id in visited:
+            return
+        visited.add(path_id)
+
+        try:
+            # hidden directories are skipped: they are not projects, and
+            # some are not readable (e.g. ".Trashes" on macOS volumes)
+            subdirs = sorted(
+                x for x in path.iterdir() if x.is_dir() and not x.name.startswith(".")
+            )
+        except OSError as e:
+            sys.stdout.flush()
+            print(f"⚠️ Skipping {path}: {e.strerror}", file=sys.stderr)
+            return
+
+        if any(x.name in PROJECT_SUBDIRS for x in subdirs):
+            result.append(path)
+        else:
+            for x in subdirs:
+                visit(x)
+
+    visit(library_path)
     return result
 
 
-def remove_dot_files(project_path: Path, dry_run: bool):
+def remove_dot_files(project_path: Path, dry_run: bool) -> None:
     dry_run_info = get_dry_run_info(dry_run)
     for f in project_path.rglob("._*"):
+        # macOS "._*" metadata entries are files; leave any directory alone
+        if f.is_dir() and not f.is_symlink():
+            continue
         print(f"{dry_run_info}{INDENT}❌ {f}")
         if not dry_run:
             f.unlink()
 
 
-def remove_subdir_files(project_path: Path, subdir: str, dry_run: bool):
+def remove_subdir_files(project_path: Path, subdir: str, dry_run: bool) -> None:
     dry_run_info = get_dry_run_info(dry_run)
-    export_dir = project_path / subdir
-    if export_dir.is_dir():
-        for x in export_dir.iterdir():
-            if x.is_file():
+    subdir_path = project_path / subdir
+    if subdir_path.is_dir():
+        for x in subdir_path.iterdir():
+            if x.is_symlink():
+                # remove the link itself (even a broken one), never what it
+                # points to: 'rmtree' refuses symlinks to directories anyway
+                print(f"{dry_run_info}{INDENT}❌ {x} -> {x.readlink()}")
+                if not dry_run:
+                    x.unlink()
+            elif x.is_file():
                 print(f"{dry_run_info}{INDENT}❌ {x}")
                 if not dry_run:
                     x.unlink()
@@ -110,31 +173,74 @@ def remove_subdir_files(project_path: Path, subdir: str, dry_run: bool):
 
 
 def get_file_md5_hash(file_path: Path) -> str:
-    return hashlib.md5(file_path.read_bytes()).hexdigest()
+    # reads the file in chunks, so large raw files are not loaded into memory
+    with file_path.open("rb") as f:
+        return hashlib.file_digest(f, "md5").hexdigest()
+
+
+def get_content_difference(a: Path, b: Path) -> tuple[str, str] | None:
+    """
+    None if both files have the same content, otherwise a description of
+    each file. Sizes are compared first, so files of different sizes are
+    not read at all.
+    """
+    a_size = a.stat().st_size
+    b_size = b.stat().st_size
+    if a_size != b_size:
+        return (f"{a_size} bytes", f"{b_size} bytes")
+    a_md5 = get_file_md5_hash(a)
+    b_md5 = get_file_md5_hash(b)
+    if a_md5 != b_md5:
+        return (f"MD5:{a_md5}", f"MD5:{b_md5}")
+    return None
 
 
 def are_hardlinks_supported(path: Path) -> bool:
-    dummy_file = path / ".dummy.dat"
-    dummy_link = path / ".dummy.dat.link"
+    # probe inside a private, uniquely named temporary directory, so that
+    # no existing file can be overwritten or removed
     try:
-        dummy_file.write_text("TEST", encoding="utf-8")
-        os.link(dummy_file, dummy_link)
-        hardlinks_supported = True
-    except (
-        OSError,
-        PermissionError,
-        RuntimeError,
-    ):
-        hardlinks_supported = False
-    finally:
-        if dummy_link.exists():
-            dummy_link.unlink()
-        if dummy_file.exists():
-            dummy_file.unlink()
-    return hardlinks_supported
+        with tempfile.TemporaryDirectory(dir=path, prefix=".hardlink-test-") as tmp:
+            test_file = Path(tmp) / "file"
+            test_file.touch()
+            os.link(test_file, Path(tmp) / "link")
+    except OSError:
+        return False
+    return True
 
 
-def hardlink_select_files(project_path: Path, dry_run: bool):
+class HardlinkSupport:
+    """
+    Whether hard links can be created, probed once per filesystem
+    (projects in one library can be on different mounts).
+    Not probed in dry run mode, as probing has to write to the filesystem.
+    """
+
+    def __init__(self, dry_run: bool) -> None:
+        self.probe = not dry_run
+        self._supported_by_device: dict[int, bool] = {}
+
+    def is_supported(self, path: Path) -> bool:
+        if not self.probe:
+            return True
+        device = path.stat().st_dev
+        if device not in self._supported_by_device:
+            self._supported_by_device[device] = are_hardlinks_supported(path)
+        return self._supported_by_device[device]
+
+
+def replace_with_hardlink(target: Path, source: Path) -> None:
+    """
+    Replace 'target' with a hard link to 'source' atomically: the link is
+    created under a temporary name next to 'target' first, then renamed
+    over it, so 'target' is never missing, even if linking fails.
+    """
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".hardlink-") as tmp:
+        link = Path(tmp) / target.name
+        os.link(source, link)
+        os.replace(link, target)
+
+
+def hardlink_select_files(project_path: Path, dry_run: bool) -> None:
     dry_run_info = get_dry_run_info(dry_run)
     raw_dir = project_path / PROJECT_RAW_SUBDIR
     if raw_dir.is_dir():
@@ -148,181 +254,214 @@ def hardlink_select_files(project_path: Path, dry_run: bool):
             file_name = x.name
             raw_candidate = raw_dir / file_name
             if raw_candidate.exists() and not x.samefile(raw_candidate):
-                select_md5 = get_file_md5_hash(x)
-                raw_md5 = get_file_md5_hash(raw_candidate)
-                if select_md5 == raw_md5:
+                difference = get_content_difference(x, raw_candidate)
+                if difference is None:
                     print(
                         f"{dry_run_info}{INDENT}🔗 {x}"
                         f" <- {PROJECT_RAW_SUBDIR}/{file_name}"
                     )
                     if not dry_run:
-                        x.unlink()
-                        os.link(raw_candidate, x)
+                        replace_with_hardlink(x, raw_candidate)
                 else:
+                    select_info, raw_info = difference
                     print(
                         f"{dry_run_info}{INDENT}⚠️ {x} content"
-                        f" (MD5:{select_md5}) is different from"
-                        f" {PROJECT_RAW_SUBDIR}/{x.name} (MD5:{raw_md5})"
+                        f" ({select_info}) is different from"
+                        f" {PROJECT_RAW_SUBDIR}/{x.name} ({raw_info})"
                     )
 
 
-def set_file_mode(path: Path, mode: int, display_path: str, dry_run: bool):
+def get_permissions(path: Path) -> int:
+    """Permission bits only, without the file type bits of 'st_mode'"""
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def set_file_mode(path: Path, mode: int, display_path: str, dry_run: bool) -> None:
     dry_run_info = get_dry_run_info(dry_run)
-    print(f"{dry_run_info}{INDENT}✔️ {oct(mode)} {display_path}")
+    print(f"{dry_run_info}{INDENT}✔️ {mode:#05o} {display_path}")
     if not dry_run:
         path.chmod(mode)
 
 
-def set_file_readonly(path: Path, display_path: str, dry_run: bool):
-    mode = path.stat().st_mode
-    if mode & 0o000333:
-        new_mode = mode & 0o777444
+def set_file_readonly(path: Path, display_path: str, dry_run: bool) -> None:
+    """Remove write and execute permissions"""
+    mode = get_permissions(path)
+    if mode & (WRITE_BITS | EXECUTE_BITS):
+        new_mode = mode & ~(WRITE_BITS | EXECUTE_BITS)
         set_file_mode(path, new_mode, display_path, dry_run)
 
 
-def set_file_readwrite(path: Path, display_path: str, dry_run: bool):
-    mode = path.stat().st_mode
-    if (mode & 0o000111) or ((mode & FILE_RW_MASK) != FILE_RW_MASK):
-        new_mode = (mode & 0o777666) | FILE_RW_MASK
-        set_file_mode(path, new_mode, display_path, dry_run)
+def set_file_owner_writable(path: Path, display_path: str, dry_run: bool) -> None:
+    """Set 'rw-r--r--': writable by the owner, readable by everyone"""
+    if get_permissions(path) != OWNER_WRITABLE_MODE:
+        set_file_mode(path, OWNER_WRITABLE_MODE, display_path, dry_run)
 
 
-def set_files_permissions(project_path: Path, hardlink_selects: bool, dry_run: bool):
-    raw_path_set: set[Path] = set()
+def set_files_permissions(project_path: Path, dry_run: bool) -> None:
+    raw_file_ids: set[tuple[int, int]] = set()
 
     raw_dir = project_path / PROJECT_RAW_SUBDIR
-    if raw_dir.exists():
+    if raw_dir.is_dir():
         for x in raw_dir.iterdir():
             if x.is_file():
                 set_file_readonly(x, f"{PROJECT_RAW_SUBDIR}/{x.name}", dry_run)
-                raw_path_set.add(x)
+                raw_file_ids.add(file_id(x))
 
     for x in project_path.iterdir():
         if x.is_file():
-            if hardlink_selects and (x in raw_path_set):
+            # selects hardlinked to 0_RAW share permissions with the raw
+            # file, which has already been handled above
+            if file_id(x) in raw_file_ids:
                 continue
-            if x.suffix.lower() in (".xmp", ".fpxmp", ".rrdata"):
-                set_file_readwrite(x, x.name, dry_run)
+            if x.suffix.lower() in SIDECAR_EXTENSIONS:
+                set_file_owner_writable(x, x.name, dry_run)
             else:
                 set_file_readonly(x, x.name, dry_run)
 
 
 def cleanup_project(
     project_path: Path,
-    remove_dotfiles: bool,
-    remove_edits: bool,
-    remove_exports: bool,
-    hardlink_selects: bool,
-    fix_permissions: bool,
-    dry_run: bool,
-):
-    print(f"{project_path}:")
-    if remove_dotfiles:
+    options: CleanupOptions,
+    hardlinks: HardlinkSupport | None,
+) -> None:
+    dry_run = options.dry_run
+    if options.remove_dotfiles:
         remove_dot_files(project_path, dry_run)
-    if remove_edits:
+    if options.remove_edits:
         remove_subdir_files(project_path, PROJECT_EDIT_SUBDIR, dry_run)
-    if remove_exports:
+    if options.remove_exports:
         remove_subdir_files(project_path, PROJECT_EXPORT_SUBDIR, dry_run)
-    if hardlink_selects:
-        hardlink_select_files(project_path, dry_run)
-    if fix_permissions:
-        set_files_permissions(project_path, hardlink_selects, dry_run)
-    print()
-
-
-def cleanup_photo_library(
-    library_path: Path,
-    remove_dotfiles: bool,
-    remove_edits: bool,
-    remove_exports: bool,
-    hardlink_selects: bool,
-    fix_permissions: bool,
-    dry_run: bool,
-):
-    if hardlink_selects:
-        if are_hardlinks_supported(library_path):
-            can_use_hardlinks = True
-            hardlinks_description = f"{True}"
+    if hardlinks:
+        if hardlinks.is_supported(project_path):
+            hardlink_select_files(project_path, dry_run)
         else:
-            can_use_hardlinks = False
-            hardlinks_description = "⚠️ Filesystem does not support hardlinks"
-    else:
-        can_use_hardlinks = False
-        hardlinks_description = f"{False}"
+            print(f"{INDENT}⚠️ Cannot create hardlinks here, selects not linked")
+    if options.fix_permissions:
+        set_files_permissions(project_path, dry_run)
+
+
+def cleanup_photo_library(library_path: Path, options: CleanupOptions) -> list[Path]:
+    """Returns projects that could not be fully cleaned up"""
+    hardlinks = HardlinkSupport(options.dry_run) if options.hardlink_selects else None
+    hardlinks_description = f"{options.hardlink_selects}"
+    if options.hardlink_selects and options.dry_run:
+        hardlinks_description += " (filesystem support not checked in dry run)"
 
     print(f"Library          : {library_path}")
-    print(f"Remove ._*       : {remove_dotfiles}")
-    print(f"Remove edits     : {remove_edits}")
-    print(f"Remove exports   : {remove_exports}")
+    print(f"Remove ._*       : {options.remove_dotfiles}")
+    print(f"Remove edits     : {options.remove_edits}")
+    print(f"Remove exports   : {options.remove_exports}")
     print(f"Hardlink selects : {hardlinks_description}")
-    print(f"Fix permissions  : {fix_permissions}")
-    if dry_run:
+    print(f"Fix permissions  : {options.fix_permissions}")
+    if options.dry_run:
         print("(dry run)")
     print("---------------")
 
+    failed_projects: list[Path] = []
     for project_dir in find_projects(library_path):
-        cleanup_project(
-            project_dir,
-            remove_dotfiles,
-            remove_edits,
-            remove_exports,
-            hardlink_selects and can_use_hardlinks,
-            fix_permissions,
-            dry_run,
+        print(f"{project_dir}:")
+        try:
+            cleanup_project(project_dir, options, hardlinks)
+        except OSError as e:
+            # e.g. a permission problem: report it and carry on with
+            # the remaining projects
+            sys.stdout.flush()
+            print(f"{INDENT}⚠️ {e}", file=sys.stderr)
+            failed_projects.append(project_dir)
+        print()
+
+    return failed_projects
+
+
+# (name, default, help); each switch also gets a '--no-<name>' form
+SWITCHES: list[tuple[str, bool, str]] = [
+    ("remove-dotfiles", True, "remove ._* files"),
+    ("remove-edits", True, "remove files from 1_EDIT"),
+    ("remove-exports", False, "remove files from 2_EXPORT"),
+    (
+        "hardlink-selects",
+        True,
+        "replace selects with hardlinks to matching files in 0_RAW",
+    ),
+    (
+        "fix-permissions",
+        True,
+        "remove executable flag, make raw files read-only"
+        " and sidecar (XMP) files 644",
+    ),
+    (
+        "dry-run",
+        False,
+        "print actions to be performed, but do not remove or modify any files",
+    ),
+]
+
+
+def with_current_switch_spellings(argv: list[str]) -> list[str]:
+    """
+    Accept the older '--some_switch' / '--no-some_switch' spellings by
+    rewriting them before parsing. Unlike hidden aliases, this keeps them out
+    of '--help' and keeps abbreviations such as '--dry' unambiguous.
+    """
+    legacy_names = {name.replace("-", "_"): name for name, _, _ in SWITCHES}
+    result: list[str] = []
+    for i, arg in enumerate(argv):
+        if arg == "--":  # everything after this is positional
+            return result + argv[i:]
+        for prefix in ("--no-", "--"):
+            name = arg.removeprefix(prefix)
+            if arg.startswith(prefix) and name in legacy_names:
+                arg = prefix + legacy_names[name]
+                break
+        result.append(arg)
+    return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="cleanup-photo-library")
+    parser.add_argument("library", type=Path, help="photo library path")
+    for name, default, help in SWITCHES:
+        parser.add_argument(
+            f"--{name}",
+            help=help,
+            action=argparse.BooleanOptionalAction,
+            default=default,
         )
+
+    args = parser.parse_args(with_current_switch_spellings(sys.argv[1:]))
+
+    if not args.library.is_dir():
+        parser.error(f'photo library directory not found: "{args.library}"')
+
+    options = CleanupOptions(
+        remove_dotfiles=args.remove_dotfiles,
+        remove_edits=args.remove_edits,
+        remove_exports=args.remove_exports,
+        hardlink_selects=args.hardlink_selects,
+        fix_permissions=args.fix_permissions,
+        dry_run=args.dry_run,
+    )
+
+    try:
+        failed_projects = cleanup_photo_library(args.library, options)
+    except OSError as e:
+        sys.stdout.flush()
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+    if failed_projects:
+        sys.stdout.flush()
+        print(
+            f"⚠️ {len(failed_projects)} project(s) could not be fully cleaned up:",
+            file=sys.stderr,
+        )
+        for p in failed_projects:
+            print(f"{INDENT}{p}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(prog="cleanup-photo-library")
-    parser.add_argument("library", type=str, help="photo library path")
-    parser.add_argument(
-        "--remove_dotfiles",
-        help="remove ._* files",
-        action=argparse.BooleanOptionalAction,
-        default=True
-    )
-    parser.add_argument(
-        "--remove_edits",
-        help="remove files from 1_EDIT",
-        action=argparse.BooleanOptionalAction,
-        default=True
-    )
-    parser.add_argument(
-        "--remove_exports",
-        help="remove files from 2_EXPORT",
-        action=argparse.BooleanOptionalAction,
-        default=False
-    )
-    parser.add_argument(
-        "--hardlink_selects",
-        help="replace selects with hardlinks to matching files in 0_RAW",
-        action=argparse.BooleanOptionalAction,
-        default=True
-    )
-    parser.add_argument(
-        "--fix_permissions",
-        help="remove executable flag and make raw files read-only",
-        action=argparse.BooleanOptionalAction,
-        default=True
-    )
-    parser.add_argument(
-        "--dry_run",
-        help="print actions to be performed, but do not remove or modify any files",
-        action=argparse.BooleanOptionalAction,
-        default=False
-    )
-
-    args = parser.parse_args()
-
-    if not Path(args.library).is_dir():
-        raise ApplicationError(f'Photo library directory not found: "{args.library}"')
-
-    cleanup_photo_library(
-        Path(args.library),
-        args.remove_dotfiles,
-        args.remove_edits,
-        args.remove_exports,
-        args.hardlink_selects,
-        args.fix_permissions,
-        args.dry_run,
-    )
+    sys.exit(main())

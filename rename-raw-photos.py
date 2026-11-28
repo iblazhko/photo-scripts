@@ -18,6 +18,8 @@ This script will:
   picture number assigned by a camera
 * append datetime prefix
 * rename raw files in 0_RAW in-place
+* rename nothing if any file cannot be renamed (no EXIF timestamp,
+  no camera number, or the new name would clash with another file)
 
 Resulting file names will look like this:
 
@@ -51,24 +53,38 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 
+import argparse
 import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
+
+REQUIRED_TOOLS = ["exiv2"]
 
 EXIV2_DATETIME_ORIGINAL = "Exif.Photo.DateTimeOriginal"
 
+camera_number_re = re.compile(r"\d{4}")
+
+# matches 'exiv2 -PVk' output, e.g.
+# "set Exif.Photo.DateTimeOriginal Ascii 2024:05:01 10:20:30"
 exiv2_datetime_re = re.compile(
-    "set "
-    + EXIV2_DATETIME_ORIGINAL.replace(".", "\\.")
-    + "\\s*(Ascii)?\\s+"
-    + "(?P<year>\\d{4})\\:(?P<month>\\d{2})\\:(?P<day>\\d{2}) "
-    + "(?P<hour>\\d{2})\\:(?P<minute>\\d{2})\\:(?P<second>\\d{2})",
-    re.IGNORECASE,
+    r"set "
+    + re.escape(EXIV2_DATETIME_ORIGINAL)
+    + r"\s+(?:Ascii\s+)?"
+    + r"(?P<year>\d{4}):(?P<month>\d{2}):(?P<day>\d{2}) "
+    + r"(?P<hour>\d{2}):(?P<minute>\d{2}):\d{2}"
 )
 
 
 class ApplicationError(Exception):
     pass
+
+
+def check_required_tools() -> None:
+    missing = [t for t in REQUIRED_TOOLS if shutil.which(t) is None]
+    if missing:
+        raise ApplicationError(f"Required tools not found: {', '.join(missing)}")
 
 
 def get_raw_path() -> Path:
@@ -78,23 +94,25 @@ def get_raw_path() -> Path:
     return raw_dir
 
 
-def get_raw_files(raw_dir: Path):
-    files = [(f.stem, f.suffix) for f in raw_dir.glob("*.*")]
+def get_raw_files(raw_dir: Path) -> list[Path]:
+    # Hidden files (e.g. macOS ".DS_Store" and "._*" resource forks) are not
+    # camera files and are skipped; so are files without an extension
+    files = sorted(
+        f
+        for f in raw_dir.iterdir()
+        if f.is_file() and f.suffix and not f.name.startswith(".")
+    )
 
-    if not any(files):
+    if not files:
         raise ApplicationError(f'No files found in "{raw_dir}"')
 
-    return sorted(files, key=lambda x: f"{x[0]}.{x[1]}")
+    return files
 
 
-def construct_new_raw_filename(raw_dir: Path, raw_file: str, ext: str):
-    camera_number = raw_file[-4:]
-    if not camera_number:
-        raise ApplicationError(
-            f'Could not extract camera number: "{raw_dir / f"{raw_file}{ext}"}"'
-        )
-
-    raw_file_path = raw_dir / f"{raw_file}{ext}"
+def construct_new_raw_file_path(raw_file_path: Path) -> Path:
+    camera_number = raw_file_path.stem[-4:]
+    if not camera_number_re.fullmatch(camera_number):
+        raise ApplicationError(f'Could not extract camera number: "{raw_file_path}"')
 
     # fmt: off
     exiv2_timestamp = [
@@ -105,67 +123,120 @@ def construct_new_raw_filename(raw_dir: Path, raw_file: str, ext: str):
     ]
     # fmt: on
 
-    exiv2_proc = subprocess.Popen(exiv2_timestamp, stdout=subprocess.PIPE)
-    exiv2_output = exiv2_proc.communicate()[0].decode("utf-8")
-
-    if not exiv2_output:
-        raise ApplicationError(f'Could not extract EXIF timestamp: "{raw_file_path}"')
-
-    match = exiv2_datetime_re.match(exiv2_output)
-    if not match:
-        raise ApplicationError(f'Could not extract EXIF timestamp: "{raw_file_path}"')
-
-    timestamp_year = match.group("year")
-    timestamp_month = match.group("month")
-    timestamp_day = match.group("day")
-    timestamp_hour = match.group("hour")
-    timestamp_minute = match.group("minute")
-
-    if not (
-        timestamp_year
-        and timestamp_month
-        and timestamp_day
-        and timestamp_hour
-        and timestamp_minute
-    ):
-        raise ApplicationError(f'Could not extract EXIF timestamp: "{raw_file_path}"')
-
-    new_name = (
-        f"{timestamp_year}{timestamp_month}{timestamp_day}"
-        f"_{timestamp_hour}{timestamp_minute}_{camera_number}"
+    exiv2_process = subprocess.run(
+        exiv2_timestamp,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
     )
 
-    return (new_name, ext.lower())
+    match = (
+        exiv2_datetime_re.match(exiv2_process.stdout)
+        if exiv2_process.returncode == 0
+        else None
+    )
+    if not match:
+        exiv2_error = exiv2_process.stderr.strip()
+        details = f" ({exiv2_error.splitlines()[-1]})" if exiv2_error else ""
+        raise ApplicationError(
+            f'Could not extract EXIF timestamp: "{raw_file_path}"{details}'
+        )
+
+    new_name = (
+        f"{match['year']}{match['month']}{match['day']}"
+        f"_{match['hour']}{match['minute']}_{camera_number}"
+    )
+
+    return raw_file_path.with_name(f"{new_name}{raw_file_path.suffix.lower()}")
 
 
-def rename_raw_file(
-    raw_dir: Path,
-    original_name: str,
-    original_extension: str,
-    new_name: str,
-    new_extension: str,
-):
-    original_file = raw_dir / f"{original_name}{original_extension}"
-    new_file = raw_dir / f"{new_name}{new_extension}"
-    original_file.rename(new_file)
+def is_existing_other_file(target: Path, source: Path) -> bool:
+    # 'samefile' check allows case-only renames on case-insensitive
+    # filesystems, where the target "exists" because it is the source itself
+    return target.exists() and not target.samefile(source)
 
 
-def rename_all_raw_files():
+def plan_renames(raw_files: list[Path]) -> list[tuple[Path, Path]]:
+    """
+    Work out new names for all files before renaming any of them, so that
+    a problem with any file (no EXIF timestamp, no camera number, a name
+    collision) leaves the whole directory untouched.
+    """
+    problems: list[str] = []
+    sources_by_target: dict[Path, list[Path]] = {}
+
+    for f in raw_files:
+        try:
+            target = construct_new_raw_file_path(f)
+        except ApplicationError as e:
+            problems.append(str(e))
+            continue
+        sources_by_target.setdefault(target, []).append(f)
+
+    renames: list[tuple[Path, Path]] = []
+    for target, sources in sources_by_target.items():
+        if len(sources) > 1:
+            names = ", ".join(f'"{s.name}"' for s in sources)
+            problems.append(
+                f'Files would end up with the same name: {names} -> "{target.name}"'
+            )
+            continue
+        source = sources[0]
+        if target.name == source.name:
+            continue
+        if is_existing_other_file(target, source):
+            problems.append(
+                f'Target file already exists: "{source.name}" -> "{target.name}"'
+            )
+            continue
+        renames.append((source, target))
+
+    if problems:
+        sys.stdout.flush()
+        for p in problems:
+            print(f"⚠️ {p}", file=sys.stderr)
+        raise ApplicationError(
+            f"{len(problems)} {'problem' if len(problems) == 1 else 'problems'}"
+            " found, no files were renamed"
+        )
+
+    return sorted(renames)
+
+
+def rename_all_raw_files() -> None:
     raw_dir = get_raw_path()
     print(f'RAW: "{raw_dir}"')
     print("=" * 65)
 
-    raw_files = get_raw_files(raw_dir)
-    if not any(raw_files):
-        print(f'No files found in "{raw_dir}"')
-    else:
-        for f, e in raw_files:
-            new_name, new_extension = construct_new_raw_filename(raw_dir, f, e)
-            if new_name != f or new_extension != e:
-                print(f"{f}{e} -> {new_name}{new_extension}")
-                rename_raw_file(raw_dir, f, e, new_name, new_extension)
-        print("Done")
+    renames = plan_renames(get_raw_files(raw_dir))
+    for source, target in renames:
+        # re-check right before renaming: 'Path.rename' silently replaces
+        # an existing target on POSIX
+        if is_existing_other_file(target, source):
+            raise ApplicationError(f'Target file already exists: "{target}"')
+        print(f"{source.name} -> {target.name}")
+        source.rename(target)
+    print("Done")
+
+
+def main() -> int:
+    # no options yet; the parser provides '--help' and rejects
+    # unexpected arguments instead of silently renaming files
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.parse_args()
+
+    try:
+        check_required_tools()
+        rename_all_raw_files()
+    except (ApplicationError, OSError) as e:
+        sys.stdout.flush()
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
 
 
 if __name__ == "__main__":
-    rename_all_raw_files()
+    sys.exit(main())
