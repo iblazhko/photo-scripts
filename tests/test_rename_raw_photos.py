@@ -4,7 +4,15 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import load_script, make_image, requires_tools, set_exif
+from conftest import (
+    assert_configure_output,
+    load_script,
+    make_image,
+    requires_tools,
+    run_script,
+    set_exif,
+    undecodable_path,
+)
 
 rename = load_script("rename-raw-photos.py")
 
@@ -231,6 +239,35 @@ class TestPlanRenames:
         assert plan.warnings == [warning]
 
 
+class TestPlanningErrors:
+    def test_file_removed_while_planning(self) -> None:
+        files = [Path("DSC_0001.NEF"), Path("DSC_0002.NEF")]
+
+        def target_exists(target: Path, source: Path) -> bool:
+            if source.name == "DSC_0001.NEF":
+                raise FileNotFoundError(2, "No such file or directory", str(source))
+            return False
+
+        plan = rename.plan_renames(files, same_time(*map(str, files)), target_exists)
+        assert plan.renames == [(files[1], Path("20240501_1020_0002.nef"))]
+        assert plan.warnings == [
+            'Not renamed "DSC_0001.NEF": No such file or directory'
+        ]
+
+    def test_exiv2_cannot_be_started(self) -> None:
+        files = [Path("DSC_0001.NEF"), Path("DSC_0002.NEF")]
+        read = same_time("DSC_0002.NEF")
+
+        def read_datetime(path: Path) -> str:
+            if path.name == "DSC_0001.NEF":
+                raise PermissionError(13, "Permission denied", "exiv2")
+            return read(path)
+
+        plan = rename.plan_renames(files, read_datetime, no_existing_files)
+        assert plan.renames == [(files[1], Path("20240501_1020_0002.nef"))]
+        assert plan.warnings == ['Not renamed "DSC_0001.NEF": Permission denied']
+
+
 class TestGetRawFiles:
     def test_skips_hidden_files_directories_and_files_without_extension(
         self, tmp_path: Path
@@ -447,8 +484,28 @@ class TestWithTools:
         assert 'Not renamed "DSC_0002.JPG": no EXIF timestamp' in err
         assert 'Not renamed "DSC_0003.NEF": could not read EXIF timestamp (' in err
 
+    def test_undecodable_file_name(self, project_dir: Path, strict_output_env) -> None:
+        raw = project_dir / "0_RAW"
+        for name in ("DSC_0001.NEF", undecodable_path(raw, "DSC", "_0002.NEF").name):
+            image = make_image(raw / "image.jpg", 8, 8)
+            set_exif(image, {"Exif.Photo.DateTimeOriginal": "2024:05:01 10:20:30"})
+            image.rename(raw / name)
+
+        result = run_script("rename-raw-photos.py", [], project_dir, strict_output_env)
+
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        assert b"DSC\xff_0002.NEF -> 20240501_1020_0002.nef" in result.stdout
+        assert sorted(f.name for f in raw.iterdir()) == [
+            "20240501_1020_0001.nef",
+            "20240501_1020_0002.nef",
+        ]
+
     def test_read_exif_datetime_reports_exiv2_errors(self, tmp_path: Path) -> None:
         not_an_image = tmp_path / "DSC_0001.NEF"
         not_an_image.write_text("not an image")
         with pytest.raises(rename.ApplicationError, match="EXIF timestamp"):
             rename.read_exif_datetime(not_an_image)
+
+
+def test_configure_output(monkeypatch) -> None:
+    assert_configure_output(rename, monkeypatch)

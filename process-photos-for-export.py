@@ -67,6 +67,7 @@ THE SOFTWARE.
 
 import argparse
 import dataclasses
+import io
 import json
 import re
 import shlex
@@ -140,6 +141,16 @@ class ApplicationError(Exception):
 
 # runs a command, like 'subprocess.run'; replaceable in tests
 Runner = Callable[..., subprocess.CompletedProcess[str]]
+
+# EXIF text is not always valid UTF-8 (e.g. Latin-1 from older cameras or
+# software): 'surrogateescape' passes such bytes through exiv2 output, the
+# override rules and back into exiv2 input unchanged
+EXIV2_RUN_OPTIONS: dict[str, Any] = {
+    "capture_output": True,
+    "encoding": "utf-8",
+    "errors": "surrogateescape",
+    "check": False,
+}
 
 
 @dataclass
@@ -275,11 +286,36 @@ def get_metadata_options(overrides_rules_file: Path | None) -> MetadataOptions:
 
 
 def map_exif_tag_from_json(tag_json: dict[str, Any]) -> ExifTag:
-    return ExifTag(
-        tag_json["tag"],
-        tag_json["value"],
-        tag_json.get("value_type", "Ascii"),
+    return validate_exif_tag(
+        ExifTag(
+            tag_json["tag"],
+            tag_json["value"],
+            tag_json.get("value_type", "Ascii"),
+        )
     )
+
+
+def validate_exif_tag(tag: ExifTag) -> ExifTag:
+    """
+    Check that a tag from the rules file can be passed to exiv2, so that
+    a mistake in the rules is reported when they are loaded, not halfway
+    through processing. Raises TypeError or ValueError.
+    """
+    for name, text in (("tag", tag.key), ("value_type", tag.value_type)):
+        if not isinstance(text, str):
+            raise TypeError(f"{name} must be a string: {text!r}")
+        if not text or any(c.isspace() for c in text):
+            raise ValueError(f"{name} must be a single word: {text!r}")
+    if not isinstance(tag.value, str):
+        raise TypeError(f"{tag.key}: value must be a string: {tag.value!r}")
+    # one exiv2 command per line, and no NUL in command line arguments
+    if any(c in tag.value for c in "\n\r\0"):
+        raise ValueError(f"{tag.key}: value must not contain line breaks or NUL")
+    try:
+        tag.value.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError as e:
+        raise ValueError(f"{tag.key}: value is not valid text: {tag.value!r}") from e
+    return tag
 
 
 def compile_rule_pattern(pattern: ExifTag) -> re.Pattern[str]:
@@ -314,13 +350,14 @@ def parse_metadata_override_rules(
     """Parse rules from JSON text; 'source' names it in error messages"""
     try:
         rules_json = json.loads(rules_text)
-        return [map_exif_override_rule_from_json(x) for x in rules_json["rules"]]
     except ValueError as e:  # json.JSONDecodeError is a ValueError
         raise ApplicationError(
             f'Could not read EXIF override rules from "{source}": {e}'
         ) from e
+    try:
+        return [map_exif_override_rule_from_json(x) for x in rules_json["rules"]]
     # AttributeError/TypeError: e.g. a string or a list where an object is expected
-    except (KeyError, TypeError, AttributeError, re.error) as e:
+    except (KeyError, TypeError, AttributeError, ValueError, re.error) as e:
         raise ApplicationError(
             f'Invalid EXIF override rules in "{source}": {type(e).__name__}: {e}'
         ) from e
@@ -569,18 +606,17 @@ def print_exiv2_error(process: subprocess.CompletedProcess[str], verbose: bool) 
         print(process.stderr.rstrip(), file=sys.stderr)
 
 
-def find_metadata_source_files(directory: Path, pattern: str) -> list[Path]:
-    # sidecars (e.g. "file.xmp", "file.nef.xmp") match the pattern too,
-    # but carry no camera EXIF data
-    return sorted(
-        f
-        for f in directory.glob(pattern)
-        if f.is_file() and f.suffix.lower() not in SIDECAR_EXTENSIONS
-    )
-
-
-def metadata_source_pattern(file: EditedFile) -> str:
-    return f"{file.metadata_source_name}*.*"
+def is_metadata_source_for(file_name: str, base_name: str) -> bool:
+    """
+    Whether a file can provide metadata for edits of photo 'base_name':
+    "X.nef", "X.jpg" or "X-Enhanced-NR.dng" can, for base name "X";
+    "X10.nef" (another photo) and "X.nef.xmp" (a sidecar) cannot.
+    Names are compared literally: "[", "?" or "*" in them are not wildcards.
+    """
+    path = Path(file_name)
+    if path.suffix.lower() in SIDECAR_EXTENSIONS:
+        return False
+    return split_name_suffixes(path.stem)[0] == base_name
 
 
 def find_metadata_source(file: EditedFile, locations: ProjectLocations) -> Path | None:
@@ -590,8 +626,10 @@ def find_metadata_source(file: EditedFile, locations: ProjectLocations) -> Path 
     if ooc_file.is_file():
         return ooc_file
     for directory in (locations.raw_dir, locations.project_dir):
-        candidates = find_metadata_source_files(
-            directory, metadata_source_pattern(file)
+        candidates = sorted(
+            f
+            for f in directory.iterdir()
+            if f.is_file() and is_metadata_source_for(f.name, file.metadata_source_name)
         )
         if candidates:
             return candidates[0]
@@ -609,17 +647,14 @@ def copy_metadata(
     target_file = locations.export_dir / f"{file.export_name}.{EXPORT_FORMAT}"
     source_file = find_metadata_source(file, locations)
     if source_file is None:
-        pattern = metadata_source_pattern(file)
-        return [f'No "{pattern}" files found to copy metadata from']
+        return [f'No "{file.metadata_source_name}.*" file found to copy metadata from']
 
     exiv2_cleanup = ["exiv2", "rm", str(target_file)]
 
     if verbose:
         print()
         print(shlex.join(exiv2_cleanup))
-    exiv2_cleanup_process = run(
-        exiv2_cleanup, capture_output=True, text=True, check=False
-    )
+    exiv2_cleanup_process = run(exiv2_cleanup, **EXIV2_RUN_OPTIONS)
     if exiv2_cleanup_process.returncode != 0:
         print_exiv2_error(exiv2_cleanup_process, verbose)
         return [f"Could not clean metadata for {target_file.name}"]
@@ -632,9 +667,7 @@ def copy_metadata(
     if verbose:
         print()
         print(shlex.join(exiv2_export))
-    exiv2_export_process = run(
-        exiv2_export, capture_output=True, encoding="utf-8", check=False
-    )
+    exiv2_export_process = run(exiv2_export, **EXIV2_RUN_OPTIONS)
     if exiv2_export_process.returncode != 0:
         print_exiv2_error(exiv2_export_process, verbose)
         return [f"Could not get metadata from {source_file.name}"]
@@ -656,11 +689,7 @@ def copy_metadata(
         print(exiv2_import_input)
         print("EOF")
     exiv2_import_process = run(
-        exiv2_import,
-        input=exiv2_import_input,
-        capture_output=True,
-        text=True,
-        check=False,
+        exiv2_import, input=exiv2_import_input, **EXIV2_RUN_OPTIONS
     )
     if exiv2_import_process.returncode == 0:
         return []
@@ -677,7 +706,7 @@ def copy_metadata(
         exiv2_set = ["exiv2", "-M", command, str(target_file)]
         if verbose:
             print(shlex.join(exiv2_set))
-        exiv2_set_process = run(exiv2_set, capture_output=True, text=True, check=False)
+        exiv2_set_process = run(exiv2_set, **EXIV2_RUN_OPTIONS)
         if exiv2_set_process.returncode != 0:
             print_exiv2_error(exiv2_set_process, verbose)
             failed_keys.append(exiv2_command_key(command))
@@ -740,7 +769,19 @@ def process_for_sharing(
     return len(warnings)
 
 
+def configure_output() -> None:
+    """
+    Print file names that are not valid UTF-8 as their original bytes, like
+    'ls' does, instead of failing with UnicodeEncodeError (Python 3.15+ does
+    this by default)
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="surrogateescape")
+
+
 def main() -> int:
+    configure_output()
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--size",

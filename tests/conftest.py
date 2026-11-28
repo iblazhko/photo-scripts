@@ -7,6 +7,8 @@ not installed (run only the other tests with: uv run pytest -m "not tools").
 """
 
 import importlib.util
+import io
+import os
 import shutil
 import subprocess
 import sys
@@ -61,7 +63,8 @@ def read_exif(path: Path, key: str) -> str | None:
     process = subprocess.run(
         ["exiv2", "-Pv", "-K", key, str(path)],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="surrogateescape",  # keeps bytes that are not valid UTF-8
         check=False,
     )
     value = process.stdout.strip()
@@ -104,3 +107,64 @@ def project_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (project / "1_EDIT").mkdir()
     monkeypatch.chdir(project)
     return project
+
+
+def undecodable_path(directory: Path, prefix: str, suffix: str) -> Path:
+    """
+    A path whose file name is not valid UTF-8 (byte 0xff in the middle).
+    Skips the test on filesystems that do not allow such names (e.g. APFS).
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    path = Path(
+        os.fsdecode(os.fsencode(directory / prefix) + b"\xff" + suffix.encode())
+    )
+    try:
+        path.touch()
+        path.unlink()
+    except OSError:
+        pytest.skip("the filesystem does not allow file names that are not UTF-8")
+    return path
+
+
+@pytest.fixture(scope="session")
+def strict_output_env() -> dict[str, str]:
+    """
+    Environment in which Python fails to print file names that are not valid
+    UTF-8, as Python 3.12-3.14 do by default in a UTF-8 locale
+    """
+    for locale_name in ("en_US.UTF-8", "en_GB.UTF-8", "de_DE.UTF-8"):
+        env = {**os.environ, "PYTHONUTF8": "0", "LC_ALL": locale_name}
+        errors = subprocess.run(
+            [sys.executable, "-c", "import sys; print(sys.stdout.errors)"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        if errors == "strict":
+            return env
+    pytest.skip("no locale in which Python fails on undecodable output")
+
+
+def run_script(
+    file_name: str, args: list[str], cwd: Path, env: dict[str, str]
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a script in a separate Python process; output is kept as bytes"""
+    return subprocess.run(
+        [sys.executable, str(REPO_DIR / file_name), *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+
+
+def assert_configure_output(module, monkeypatch) -> None:
+    """'configure_output' makes undecodable file names printable as bytes"""
+    streams = [io.TextIOWrapper(io.BytesIO(), encoding="utf-8") for _ in range(2)]
+    monkeypatch.setattr(sys, "stdout", streams[0])
+    monkeypatch.setattr(sys, "stderr", streams[1])
+    module.configure_output()
+    for stream in streams:
+        print("a\udcff.tif", file=stream, flush=True)
+        assert stream.buffer.getvalue() == b"a\xff.tif\n"

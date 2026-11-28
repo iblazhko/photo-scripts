@@ -64,6 +64,7 @@ THE SOFTWARE.
 
 import argparse
 import hashlib
+import io
 import os
 import shutil
 import stat
@@ -550,7 +551,19 @@ def parse_arguments(argv: list[str]) -> tuple[Path, CleanupOptions]:
     return args.library, options
 
 
+def configure_output() -> None:
+    """
+    Print file names that are not valid UTF-8 as their original bytes, like
+    'ls' does, instead of failing with UnicodeEncodeError (Python 3.15+ does
+    this by default)
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="surrogateescape")
+
+
 def main() -> int:
+    configure_output()
     library, options = parse_arguments(sys.argv[1:])
 
     try:

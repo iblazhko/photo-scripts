@@ -57,6 +57,7 @@ THE SOFTWARE.
 """
 
 import argparse
+import io
 import re
 import shutil
 import subprocess
@@ -220,6 +221,9 @@ def plan_renames(
         except ApplicationError as e:
             plan.warnings.append(f'Not renamed "{f.name}": {e}')
             continue
+        except OSError as e:
+            plan.warnings.append(f'Not renamed "{f.name}": {e.strerror or e}')
+            continue
 
         if get_camera_number(f.stem) is None:
             plan.warnings.append(
@@ -234,7 +238,13 @@ def plan_renames(
                 f' of "{sources_by_target[target].name}"'
             )
             continue
-        if target_exists(target, f):
+        try:
+            exists = target_exists(target, f)
+        except OSError as e:
+            # e.g. the file was removed by another program meanwhile
+            plan.warnings.append(f'Not renamed "{f.name}": {e.strerror or e}')
+            continue
+        if exists:
             plan.warnings.append(
                 f'Not renamed "{f.name}": "{target.name}" already exists'
             )
@@ -294,7 +304,19 @@ def pluralize(word: str, count: int) -> str:
     return word if count == 1 else f"{word}s"
 
 
+def configure_output() -> None:
+    """
+    Print file names that are not valid UTF-8 as their original bytes, like
+    'ls' does, instead of failing with UnicodeEncodeError (Python 3.15+ does
+    this by default)
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="surrogateescape")
+
+
 def main() -> int:
+    configure_output()
     # no options yet; the parser provides '--help' and rejects
     # unexpected arguments instead of silently renaming files
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

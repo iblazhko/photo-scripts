@@ -5,7 +5,12 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import load_script
+from conftest import (
+    assert_configure_output,
+    load_script,
+    run_script,
+    undecodable_path,
+)
 
 cleanup = load_script("cleanup-photo-library.py")
 
@@ -477,3 +482,24 @@ class TestCleanupLibrary:
         )
         monkeypatch.setattr(sys, "argv", ["cleanup-photo-library.py", str(tmp_path)])
         assert cleanup.main() == exit_code
+
+
+class TestUndecodableFileNames:
+    def test_configure_output(self, monkeypatch) -> None:
+        assert_configure_output(cleanup, monkeypatch)
+
+    def test_cleanup(self, tmp_path: Path, strict_output_env) -> None:
+        project = make_project(tmp_path / "A")
+        edit = undecodable_path(project / "1_EDIT", "a", ".tif")
+        edit.touch()
+        dot_file = undecodable_path(project, "._b", ".nef")
+        dot_file.touch()
+
+        result = run_script(
+            "cleanup-photo-library.py", [str(tmp_path)], tmp_path, strict_output_env
+        )
+
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        assert b"1_EDIT/a\xff.tif" in result.stdout
+        assert not edit.exists()
+        assert not dot_file.exists()

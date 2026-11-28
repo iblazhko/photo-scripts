@@ -7,13 +7,16 @@ from pathlib import Path
 
 import pytest
 from conftest import (
+    assert_configure_output,
     grey_levels,
     image_size,
     load_script,
     make_image,
     read_exif,
     requires_tools,
+    run_script,
     set_exif,
+    undecodable_path,
 )
 
 export = load_script("process-photos-for-export.py")
@@ -230,6 +233,31 @@ class TestOverrideRules:
         assert '"exif.json"' in str(e.value)
 
     @pytest.mark.parametrize(
+        ("tag_json", "message"),
+        [
+            ({"tag": "Exif.Image.Artist", "value": "a\u0000b"}, "line breaks or NUL"),
+            ({"tag": "Exif.Image.Artist", "value": "line\none"}, "line breaks or NUL"),
+            ({"tag": "Exif.Image.Artist", "value": "a\ud800"}, "not valid text"),
+            ({"tag": "Exif.Image.Artist", "value": 5}, "must be a string"),
+            ({"tag": "Exif.Image Artist", "value": "x"}, "tag must be a single word"),
+            ({"tag": "", "value": "x"}, "tag must be a single word"),
+            (
+                {"tag": "Exif.Image.Artist", "value": "x", "value_type": ""},
+                "value_type must be a single word",
+            ),
+        ],
+    )
+    def test_invalid_tags(self, tag_json: dict, message: str) -> None:
+        rules_text = json.dumps({"rules": [{"tags": [tag_json]}]})
+        with pytest.raises(export.ApplicationError, match=message):
+            export.parse_metadata_override_rules(rules_text, "exif.json")
+
+    def test_tags_that_are_not_utf8_are_accepted(self) -> None:
+        # as read from exiv2 output with 'surrogateescape' (Latin-1 "é")
+        [rule] = rules({"tags": [{"tag": "Exif.Image.Artist", "value": "Jos\udce9"}]})
+        assert rule.tags[0].value == "Jos\udce9"
+
+    @pytest.mark.parametrize(
         ("tag", "matches"),
         [
             ("set Exif.Photo.LensModel Ascii Leica M 35mm f/1.4", True),
@@ -382,9 +410,11 @@ class FakeExiv2:
         self.print_output = print_output
         self.failing = failing
         self.calls: list[tuple[list[str], str | None]] = []
+        self.options: list[dict] = []
 
     def __call__(self, command: list[str], input: str | None = None, **kwargs):
         self.calls.append((command, input))
+        self.options.append(kwargs)
         action = command[1]
         if action == "-M":
             action = f"-M {command[2].split()[1]}"
@@ -444,6 +474,16 @@ class TestCopyMetadata:
             ]
         )
 
+    def test_text_that_is_not_utf8_is_passed_through(self, locations) -> None:
+        # a Latin-1 "é" read with 'surrogateescape', as 'subprocess.run' does
+        exiv2 = FakeExiv2("set Exif.Image.Artist  Ascii  Jos\udce9\n")
+        assert self.copy(locations, exiv2) == []
+        assert exiv2.calls[2][1] == "set Exif.Image.Artist Ascii Jos\udce9"
+        assert all(
+            o["encoding"] == "utf-8" and o["errors"] == "surrogateescape"
+            for o in exiv2.options
+        )
+
     def test_falls_back_to_setting_tags_one_by_one(self, locations) -> None:
         exiv2 = FakeExiv2(
             self.PRINT_OUTPUT, failing=("-m-", "-M Exif.Image.ImageDescription")
@@ -473,9 +513,32 @@ class TestCopyMetadata:
     def test_no_metadata_source(self, locations) -> None:
         exiv2 = FakeExiv2()
         assert self.copy(locations, exiv2, "Y.tif") == [
-            'No "Y*.*" files found to copy metadata from'
+            'No "Y.*" file found to copy metadata from'
         ]
         assert exiv2.calls == []
+
+
+@pytest.mark.parametrize(
+    ("file_name", "base_name", "expected"),
+    [
+        ("X.nef", "X", True),
+        ("X.jpg", "X", True),
+        ("X-Enhanced-NR.dng", "X", True),
+        ("X10.nef", "X", False),  # another photo
+        ("X.nef.xmp", "X", False),  # sidecars
+        ("X.XMP", "X", False),
+        ("X.nef.dop", "X", False),
+        ("._X.nef", "X", False),
+        # names are compared literally, not as wildcard patterns
+        ("X [HDR].nef", "X [HDR]", True),
+        ("X H.nef", "X [HDR]", False),
+        ("X1.nef", "X?", False),
+        ("a**b.nef", "a**b", True),
+        ("aXb.nef", "a*b", False),
+    ],
+)
+def test_is_metadata_source_for(file_name: str, base_name: str, expected: bool) -> None:
+    assert export.is_metadata_source_for(file_name, base_name) is expected
 
 
 class TestFindMetadataSource:
@@ -506,6 +569,15 @@ class TestFindMetadataSource:
         (locations.project_dir / "X-Enhanced-NR.dng").touch()
         (locations.project_dir / "X.xmp").touch()
         assert self.find(locations) == locations.project_dir / "X-Enhanced-NR.dng"
+
+    def test_special_characters_in_name(self, locations) -> None:
+        for name in ("X H.nef", "X [HDR].nef"):
+            (locations.raw_dir / name).touch()
+        assert self.find(locations, "X [HDR].tif") == locations.raw_dir / "X [HDR].nef"
+
+    def test_other_photo_with_longer_name(self, locations) -> None:
+        (locations.raw_dir / "file10.nef").touch()
+        assert self.find(locations, "file1.tif") is None
 
     def test_not_found(self, locations) -> None:
         (locations.raw_dir / "X.xmp").touch()
@@ -613,6 +685,48 @@ class TestWithTools:
         assert "Done (1 file, 2 warnings)" in output.out
         assert '"X_edited.tif" would also be exported to "X.jpg"' in output.err
 
+    def test_metadata_that_is_not_utf8(self, project_dir: Path, monkeypatch) -> None:
+        for name, artist in [("A", "Jane"), ("B", "Jos\udce9"), ("C", "John")]:
+            make_image(project_dir / "1_EDIT" / f"{name}.tif", 64, 48)
+            set_exif(
+                make_image(project_dir / "0_RAW" / f"{name}.jpg", 16, 12),
+                # surrogates become the original bytes in command line arguments
+                {"Exif.Image.Artist": artist},
+            )
+        assert self.run_main(monkeypatch, "--border", "none") == 0
+        export_dir = project_dir / "2_EXPORT"
+        assert read_exif(export_dir / "B.jpg", "Exif.Image.Artist") == "Jos\udce9"
+        assert read_exif(export_dir / "C.jpg", "Exif.Image.Artist") == "John"
+
+    def test_undecodable_file_name(
+        self, project_dir: Path, tmp_path: Path, strict_output_env
+    ) -> None:
+        edit = undecodable_path(project_dir / "1_EDIT", "B", ".tif")
+        make_image(edit, 64, 48)
+        raw = undecodable_path(project_dir / "0_RAW", "B", ".jpg")
+        set_exif(make_image(raw, 16, 12), {"Exif.Image.Make": "Test"})
+
+        env = {**strict_output_env, "HOME": str(tmp_path)}  # no default exif.json
+        result = run_script("process-photos-for-export.py", [], project_dir, env)
+
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        assert b"B\xff.tif" in result.stdout
+        exported = project_dir / "2_EXPORT" / raw.name
+        assert read_exif(exported, "Exif.Image.Make") == "Test"
+
+    def test_metadata_source_with_special_characters(
+        self, project_dir: Path, monkeypatch
+    ) -> None:
+        make_image(project_dir / "1_EDIT" / "X [HDR].tif", 64, 48)
+        for name, model in [("X H.jpg", "other photo"), ("X [HDR].nef", "this photo")]:
+            image = make_image(project_dir / "0_RAW" / "image.jpg", 16, 12)
+            set_exif(image, {"Exif.Image.Model": model})
+            image.rename(project_dir / "0_RAW" / name)
+
+        assert self.run_main(monkeypatch, "--border", "none") == 0
+        exported = project_dir / "2_EXPORT" / "X [HDR].jpg"
+        assert read_exif(exported, "Exif.Image.Model") == "this photo"
+
     def test_missing_metadata_source_is_a_warning(
         self, project_dir: Path, monkeypatch, capsys
     ) -> None:
@@ -621,10 +735,14 @@ class TestWithTools:
             self.run_main(monkeypatch, "--border", "none") == export.EXIT_CODE_WARNINGS
         )
         assert (project_dir / "2_EXPORT" / "X.jpg").is_file()
-        assert "files found to copy metadata from" in capsys.readouterr().err
+        assert "file found to copy metadata from" in capsys.readouterr().err
 
     def test_conversion_failure_is_a_warning(
         self, project_dir: Path, monkeypatch
     ) -> None:
         (project_dir / "1_EDIT" / "X.tif").write_text("not an image")
         assert self.run_main(monkeypatch) == export.EXIT_CODE_WARNINGS
+
+
+def test_configure_output(monkeypatch) -> None:
+    assert_configure_output(export, monkeypatch)
